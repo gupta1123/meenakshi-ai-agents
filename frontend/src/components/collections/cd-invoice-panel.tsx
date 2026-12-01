@@ -95,7 +95,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   // One line of facts, then one line of meaning.
   const lastCounted = payments.filter(p=>p.counted).at(-1);
   const late = payments.filter(p=>!p.counted).reduce((sum,p)=>sum+Number(p.amount),0);
-  const facts = `${exact(paid)} counted by ${shortDay(lastCounted?.date ?? deadline)}${late ? ` ? ${exact(late)} received after the deadline` : ""}`;
+  const facts = `${exact(paid)} counted by ${shortDay(lastCounted?.date ?? deadline)}${late ? ` · ${exact(late)} received after the deadline` : ""}`;
   const refs=(row.creditNoteReferences??[]).filter(ref=>ref.purpose!=="adjustment" || ref.reviewReason);
   const reviewable=row.creditNoteReviewRequired && refs.length>0 && refs.every(ref=>ref.purpose==="cash_discount");
   const resolved=row.reviewedCredit;
@@ -144,21 +144,22 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
         <p className={styles.heroFacts}>{facts}</p>
         {result && !reviewable && <p className={styles.heroContext}>{result}</p>}
         {reviewable && <section aria-label="Review existing cash discount">
-          <strong>{resolved ? resolved.credited>resolved.eligible ? `Review excess credit of ${money(resolved.credited-resolved.eligible)}` : resolved.remaining>0 ? `${money(resolved.remaining)} remaining` : "Review complete ? no further credit due" : `Check whether the ${money(credit)} discount was already given`}</strong>
+          <strong>{resolved ? resolved.credited>resolved.eligible ? `Review excess credit of ${money(resolved.credited-resolved.eligible)}` : resolved.remaining>0 ? `${money(resolved.remaining)} remaining` : "Review complete. No further credit due." : `Check whether the ${money(credit)} discount was already given`}</strong>
           {refs.map(ref=><div key={ref.tallyGuid}>
-            <details><summary>View CN {ref.voucherNumber} ? {money(Number(ref.noteAmount))}</summary>
+            <details><summary>View CN {ref.voucherNumber} · {money(Number(ref.noteAmount))}</summary>
               <p>{ref.narration || ref.reviewReason}</p>
               {ref.allocationDetails?.length ? <p>Applied in Tally to {ref.allocationDetails.map(a=>`${a.bill} (${money(Math.abs(Number(a.amount)))})`).join(", ")}</p> : null}
             </details>
             {!resolved && onReview && ref.evidenceKey && <label>Amount from CN {ref.voucherNumber} for this invoice
               <input type="number" min="0" max={ref.noteAmount} step="0.01" value={amounts[ref.tallyGuid]??suggested(ref)} onChange={e=>setAmounts({...amounts,[ref.tallyGuid]:e.target.value})}/>
             </label>}
+            {!resolved && onReview && ref.evidenceKey && <button type="button" onClick={()=>setAmounts({...amounts,[ref.tallyGuid]:"0"})}>This note does not cover this invoice</button>}
           </div>)}
-          {resolved ? <><p>Eligible {money(resolved.eligible)} ? Confirmed credit {money(resolved.credited)} ? Remaining {money(resolved.remaining)}</p>
+          {resolved ? <><p>Eligible {money(resolved.eligible)} · Confirmed credit {money(resolved.credited)} · Remaining {money(resolved.remaining)}</p>
             {resolved.remaining>0 && !row.gstDeadlinePassed && allowBalancePosting && onReview && (!note||["failed","cancelled"].includes(note.status)) && <Button disabled={reviewBusy} onClick={()=>void act("issue")}>Create credit note for {money(resolved.remaining)}</Button>}
           </> : onReview && refs.every(ref=>ref.evidenceKey) ? <>
-            <p>Enter zero if the note does not cover this invoice.</p>
-            {refs.some(ref=>(amounts[ref.tallyGuid]??suggested(ref))==="0" || (amounts[ref.tallyGuid]!==undefined && Number(amounts[ref.tallyGuid])===0)) && <label>Why does this note cover ?0 of the invoice?<input value={reason} onChange={e=>setReason(e.target.value)}/></label>}
+            <p>Confirm only the part of the note that covers this invoice.</p>
+            {refs.some(ref=>(amounts[ref.tallyGuid]??suggested(ref))==="0" || (amounts[ref.tallyGuid]!==undefined && Number(amounts[ref.tallyGuid])===0)) && <label>Why does this note cover none of this invoice?<input value={reason} onChange={e=>setReason(e.target.value)}/></label>}
             <Button disabled={reviewBusy || refs.some(ref=>{const v=amounts[ref.tallyGuid]??suggested(ref);return !v || Number(v)<0 || Number(v)>Number(ref.noteAmount) || Number(v)===0&&!reason.trim()})} onClick={()=>void act("confirm")}>Confirm {money(refs.reduce((sum,ref)=>sum+Number(amounts[ref.tallyGuid]??suggested(ref)),0))} already credited</Button>
           </> : <p>{onReview?"Refresh the cash-discount check to load the Tally note details.":"Finance can confirm the amount already credited."}</p>}
           {reviewError && <p role="alert">{reviewError}</p>}
