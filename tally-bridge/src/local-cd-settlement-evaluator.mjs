@@ -202,7 +202,7 @@ export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, cus
       paymentCount: payments.length,
       latestPaymentDate: payments.at(-1)?.receiptDate ?? null,
       reviewMessage,
-      creditNoteReferences: notes.map((note) => ({ tallyGuid: note.tallyGuid, voucherNumber: note.voucherNumber, voucherDate: note.voucherDate, amount: money(decimal(note.amount).abs()), noteAmount: money(decimal(note.noteAmount ?? note.amount).abs()), purpose: note.purpose ?? "cash_discount", matchedBy: note.matchedBy ?? "narration", reviewReason: note.reviewReason ?? null })),
+      creditNoteReferences: notes.map((note) => ({ ...(note.evidenceKey ? { evidenceKey: note.evidenceKey, narration: note.narration, allocationDetails: note.allocationDetails } : {}), tallyGuid: note.tallyGuid, voucherNumber: note.voucherNumber, voucherDate: note.voucherDate, amount: money(decimal(note.amount).abs()), noteAmount: money(decimal(note.noteAmount ?? note.amount).abs()), purpose: note.purpose ?? "cash_discount", matchedBy: note.matchedBy ?? "narration", reviewReason: note.reviewReason ?? null })),
       // Shown in the invoice side panel: each payment and whether it counted.
       payments: payments.map((payment) => ({
         voucherNumber: payment.receiptNumber ?? null,

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import Decimal from "decimal.js";
 
 export const CREDIT_NOTE_MATCHING_VERSION = 2;
@@ -133,7 +134,10 @@ export function matchCreditNotes(invoices, notes, customers) {
     const total = [...matched.values()].reduce((sum, item) => sum.plus(item.amount), new Decimal(0));
     const customerCredits = (note.sourcePayload?.ledgerEntries ?? []).reduce((sum, entry) => sum.plus(Decimal.max(new Decimal(entry.amount || 0), 0)), new Decimal(0));
     const excessive = total.gt(Decimal.max(new Decimal(note.grossAmount || 0).abs(), customerCredits).plus("0.01"));
-    for (const { invoice, amount, matchedBy, reviewReason } of matched.values()) result.get(invoice.tallyGuid).push({ tallyGuid: note.guid, voucherNumber: note.voucherNumber || null, voucherDate: note.voucherDate, amount: excessive ? "0" : amount, noteAmount: Decimal.max(new Decimal(note.grossAmount || 0).abs(), customerCredits).toFixed(), purpose, matchedBy, reviewReason: reviewReason || (excessive ? "Credit Note allocations exceed its total." : purpose === "unclear" ? "Check whether this Credit Note is Cash Discount or another adjustment." : purpose === "sales_return" ? "Sales return affects this invoice; review the eligible quantity before giving Cash Discount." : null) });
+    const allocationDetails = allocations.map(a => ({ bill: a.billReference || "", amount: String(a.sourcePayload?.rawAmount ?? a.allocatedAmount), target: a.targetVoucherGuid || "", ledger: a.ledgerName || "" }));
+    const narration = note.narration || "";
+    const evidenceKey = createHash("sha256").update(JSON.stringify([note.guid,note.voucherDate,note.voucherNumber,purpose,narration,allocationDetails,note.grossAmount])).digest("hex");
+    for (const { invoice, amount, matchedBy, reviewReason } of matched.values()) result.get(invoice.tallyGuid).push({ evidenceKey, narration, allocationDetails, tallyGuid: note.guid, voucherNumber: note.voucherNumber || null, voucherDate: note.voucherDate, amount: excessive ? "0" : amount, noteAmount: Decimal.max(new Decimal(note.grossAmount || 0).abs(), customerCredits).toFixed(), purpose, matchedBy, reviewReason: reviewReason || (excessive ? "Credit Note allocations exceed its total." : purpose === "unclear" ? "Check whether this Credit Note is Cash Discount or another adjustment." : purpose === "sales_return" ? "Sales return affects this invoice; review the eligible quantity before giving Cash Discount." : null) });
   }
   return result;
 }

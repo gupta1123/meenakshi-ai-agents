@@ -248,6 +248,15 @@ async function checkExistingCashDiscount(note, config) {
           a.allocationType === "new_ref" && a.ledgerName === customer.ledgerName).map(a => a.billReference) }));
     matches = matchCreditNotes([invoice, ...others], notes, [customer]).get(source.guid) ?? [];
   }
+  if (Array.isArray(note.reviewedCashDiscount)) {
+    const approvals = note.reviewedCashDiscount;
+    const live = matches.filter(m => m.purpose === "cash_discount" || m.reviewReason);
+    if (!approvals.length || live.length !== approvals.length || !live.every(m =>
+      m.purpose === "cash_discount" && approvals.some(a => a.guid === m.tallyGuid && a.key === m.evidenceKey))) {
+      throw new Error("The existing Tally credit notes changed. Refresh the calculation and review the remaining credit.");
+    }
+    return;
+  }
   const existing = matches.find(m => m.purpose === "cash_discount" || m.reviewReason);
   if (existing) throw new Error(`Review Tally Credit Note ${existing.voucherNumber || existing.tallyGuid} before issuing Cash Discount for ${source.number || source.guid}.`);
 }

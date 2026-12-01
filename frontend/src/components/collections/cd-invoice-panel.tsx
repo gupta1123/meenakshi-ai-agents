@@ -1,6 +1,7 @@
 "use client";
 
 // Review one per-MT Cash Discount invoice without obscuring the decision with audit detail.
+import { useState } from "react";
 import type { Calendar } from "./types";
 import { Button, Drawer, StatusBadge, formatMoney, formatTonnes } from "./ui";
 import type { CdSettlementRow } from "./cash-discount-settlements";
@@ -58,12 +59,18 @@ type BodyProps = {
   busy: boolean;
   companyName: string;
   onCreate: () => void;
+  allowBalancePosting?: boolean;
+  onReview?: (action:"confirm"|"issue", decisions?:Record<string,{key:string;amount:string;reason:string}>)=>Promise<void>;
 };
 
 export const cdInvoiceDescription = (row: CdSettlementRow) => `Invoice ${row.invoiceNumber ?? "—"} · ${longDate(row.invoiceDate)}${row.customerGroup ? ` · ${row.customerGroup}` : ""}`;
 
 /** The invoice check itself, without a drawer around it, so another drawer can show it as a step. */
-export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyName, onCreate }: BodyProps) {
+export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyName, onCreate, onReview, allowBalancePosting }: BodyProps) {
+  const [reviewBusy,setReviewBusy]=useState(false);
+  const [reviewError,setReviewError]=useState("");
+  const [amounts,setAmounts]=useState<Record<string,string>>({});
+  const [reason,setReason]=useState("");
   const bill = Number(row.invoiceAmount);
   const paid = Number(row.paidByDeadline);
   const discount = Number(row.discountAmount);
@@ -76,23 +83,32 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const timelineEnd = lastPaymentDate && lastPaymentDate > deadline ? [lastPaymentDate, addDays(deadline, 7)].sort()[0] : deadline;
   const days = windowDays(row, calendar, timelineEnd);
   const laterPayments = (row.payments ?? []).filter((payment) => payment.date.slice(0, 10) > timelineEnd);
-  const paidLater = Math.max(0, Number(row.paidToDate) - paid);
+  const paidLater = (row.payments ?? []).filter(p=>!p.counted).reduce((sum,p)=>sum+Number(p.amount),0);
   // Why the deadline moved: off days from day N up to the deadline.
   const movedFor = days.slice(row.windowWorkingDays).filter((item) => item.kind === "off" && item.date <= deadline);
   const daysAfter = (value: string) => Math.round((day(value).getTime() - day(row.invoiceDate).getTime()) / 86_400_000);
   const payments = [...(row.payments ?? [])].sort((left, right) => left.date.localeCompare(right.date));
-  // The day the payments first covered the amount due (or the last on-time payment).
-  let running = 0;
-  const reached = payments.find((payment) => (running += Number(payment.amount)) >= target - 1) ?? null;
-  const paidOn = reached?.date ?? row.latestPaymentDate ?? null;
   // The discount is GST-inclusive: taxable part = credit ÷ 1.18.
   const taxable = Math.round((credit / 1.18) * 100) / 100;
   const gst = Math.round((credit - taxable) * 100) / 100;
 
   // One line of facts, then one line of meaning.
-  const facts = paid > 0 && paidOn
-    ? `${exact(paid)} paid on day ${daysAfter(paidOn)} of ${row.windowWorkingDays} · ${shortDay(paidOn)}`
-    : `No payment by the deadline, ${shortDay(deadline)}`;
+  const lastCounted = payments.filter(p=>p.counted).at(-1);
+  const late = payments.filter(p=>!p.counted).reduce((sum,p)=>sum+Number(p.amount),0);
+  const facts = `${exact(paid)} counted by ${shortDay(lastCounted?.date ?? deadline)}${late ? ` ? ${exact(late)} received after the deadline` : ""}`;
+  const refs=(row.creditNoteReferences??[]).filter(ref=>ref.purpose!=="adjustment" || ref.reviewReason);
+  const reviewable=row.creditNoteReviewRequired && refs.length>0 && refs.every(ref=>ref.purpose==="cash_discount");
+  const resolved=row.reviewedCredit;
+  const suggested=(ref:typeof refs[number])=>Number(ref.amount)>0 ? ref.amount : refs.length===1 && ref.matchedBy==="narration" ? Math.min(credit,Number(ref.noteAmount)).toFixed(2) : "";
+  async function act(action:"confirm"|"issue") {
+    if(!onReview || reviewBusy)return;
+    setReviewBusy(true);setReviewError("");
+    try{
+      const decisions=Object.fromEntries(refs.map(ref=>[ref.tallyGuid,{key:ref.evidenceKey??"",amount:amounts[ref.tallyGuid]??suggested(ref),reason}]));
+      await onReview(action,decisions);
+    }catch(e){setReviewError(e instanceof Error?e.message:"Review could not be saved.");}
+    finally{setReviewBusy(false);}
+  }
   // The badge already says "Discount earned" / "Paid in full", so those need no sentence.
   const result = row.status === "credited" ? "An existing Cash Discount Credit Note is recorded in Tally."
     : row.creditNoteReviewRequired ? row.reviewMessage ?? "Review the existing Credit Note before any further credit."
@@ -126,7 +142,27 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
           <span className={styles.heroAmount}><small>{row.status === "credited" ? "Already given" : row.creditNoteReviewRequired ? "Calculated discount" : credit > 0 ? "Credit Note" : "Discount on offer"}</small><strong>{money(row.status === "credited" ? Number(row.alreadyCredited) : credit > 0 ? credit : discount)}</strong></span>
         </div>
         <p className={styles.heroFacts}>{facts}</p>
-        {result && <p className={styles.heroContext}>{result}</p>}
+        {result && !reviewable && <p className={styles.heroContext}>{result}</p>}
+        {reviewable && <section aria-label="Review existing cash discount">
+          <strong>{resolved ? resolved.credited>resolved.eligible ? `Review excess credit of ${money(resolved.credited-resolved.eligible)}` : resolved.remaining>0 ? `${money(resolved.remaining)} remaining` : "Review complete ? no further credit due" : `Check whether the ${money(credit)} discount was already given`}</strong>
+          {refs.map(ref=><div key={ref.tallyGuid}>
+            <details><summary>View CN {ref.voucherNumber} ? {money(Number(ref.noteAmount))}</summary>
+              <p>{ref.narration || ref.reviewReason}</p>
+              {ref.allocationDetails?.length ? <p>Applied in Tally to {ref.allocationDetails.map(a=>`${a.bill} (${money(Math.abs(Number(a.amount)))})`).join(", ")}</p> : null}
+            </details>
+            {!resolved && onReview && ref.evidenceKey && <label>Amount from CN {ref.voucherNumber} for this invoice
+              <input type="number" min="0" max={ref.noteAmount} step="0.01" value={amounts[ref.tallyGuid]??suggested(ref)} onChange={e=>setAmounts({...amounts,[ref.tallyGuid]:e.target.value})}/>
+            </label>}
+          </div>)}
+          {resolved ? <><p>Eligible {money(resolved.eligible)} ? Confirmed credit {money(resolved.credited)} ? Remaining {money(resolved.remaining)}</p>
+            {resolved.remaining>0 && !row.gstDeadlinePassed && allowBalancePosting && onReview && (!note||["failed","cancelled"].includes(note.status)) && <Button disabled={reviewBusy} onClick={()=>void act("issue")}>Create credit note for {money(resolved.remaining)}</Button>}
+          </> : onReview && refs.every(ref=>ref.evidenceKey) ? <>
+            <p>Enter zero if the note does not cover this invoice.</p>
+            {refs.some(ref=>(amounts[ref.tallyGuid]??suggested(ref))==="0" || (amounts[ref.tallyGuid]!==undefined && Number(amounts[ref.tallyGuid])===0)) && <label>Why does this note cover ?0 of the invoice?<input value={reason} onChange={e=>setReason(e.target.value)}/></label>}
+            <Button disabled={reviewBusy || refs.some(ref=>{const v=amounts[ref.tallyGuid]??suggested(ref);return !v || Number(v)<0 || Number(v)>Number(ref.noteAmount) || Number(v)===0&&!reason.trim()})} onClick={()=>void act("confirm")}>Confirm {money(refs.reduce((sum,ref)=>sum+Number(amounts[ref.tallyGuid]??suggested(ref)),0))} already credited</Button>
+          </> : <p>{onReview?"Refresh the cash-discount check to load the Tally note details.":"Finance can confirm the amount already credited."}</p>}
+          {reviewError && <p role="alert">{reviewError}</p>}
+        </section>}
         {credit > 0 && <div className={styles.noteStatus}>
           {created ? <div className={styles.noteDone}>
               <strong>CN {note!.verified_voucher_number ?? "created"} · {money(Number(note!.amount ?? credit))}</strong>
@@ -169,14 +205,14 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
 
       {(row.creditNoteReferences?.length ?? 0) > 0 && <section className={styles.section} aria-labelledby="cd-existing-notes">
         <h3 id="cd-existing-notes">Existing Credit Notes in Tally</h3>
-        <p className={styles.paymentMeta}>Cash Discount already given: {money(Number(row.alreadyCredited))}</p>
+        <p className={styles.paymentMeta}>Cash Discount {resolved ? "confirmed for this invoice" : "directly linked to this invoice"}: {money(Number(row.alreadyCredited))}</p>
         <ul className={styles.payments} aria-label="Credit Notes linked to this invoice">
           {row.creditNoteReferences!.map((existing, index) => <li key={`${existing.tallyGuid}-${index}`}>
             <div><strong>CN {existing.voucherNumber ?? "—"}</strong><small>{longDate(existing.voucherDate)} · {existing.purpose === "cash_discount" ? "Cash Discount" : existing.purpose === "adjustment" ? "Other adjustment" : existing.purpose === "sales_return" ? "Sales return" : "Needs review"}</small><small>{existing.reviewReason ?? (existing.matchedBy === "narration" ? "Invoice named in the description" : "Linked to this invoice in Tally")}</small></div>
             <div><strong>{money(Number(existing.matchedBy === "unresolved" || !Number(existing.amount) ? existing.noteAmount ?? existing.amount : existing.amount))}</strong>{(existing.matchedBy === "unresolved" || !Number(existing.amount)) && <small>Note total · allocation needs review</small>}</div>
           </li>)}
         </ul>
-        {row.creditNoteReviewRequired && <p className={styles.warn}>Review the existing notes before creating another Credit Note.</p>}
+        {row.creditNoteReviewRequired && !resolved && !reviewable && <p className={styles.warn}>Review the existing notes before creating another Credit Note.</p>}
       </section>}
 
       <section className={styles.section} aria-labelledby="cd-payment">

@@ -35,6 +35,25 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
     if (runResult.error) throw runResult.error;
     const run = runResult.data?.[0] ?? null;
 
+    const { data: reviews, error: reviewError } = await supabase.from("cd_invoice_credit_reviews")
+      .select("invoice_guid,decisions").eq("company_id", company.id);
+    if (reviewError) throw reviewError;
+    const byInvoice = new Map((reviews ?? []).map(review => [review.invoice_guid, review.decisions]));
+    function annotate(row: Record<string,unknown>) {
+      row.reviewRunId = run?.id;
+      row.gstDeadlinePassed = typeof row.gstLastDate === "string" && row.gstLastDate < new Date(Date.now()+19800000).toISOString().slice(0,10);
+      const refs = Array.isArray(row.creditNoteReferences) ? row.creditNoteReferences.filter(ref => ref.purpose !== "adjustment" || ref.reviewReason) : [];
+      const decisions = byInvoice.get(row.invoiceGuid);
+      if (!refs.length || !decisions || !refs.every(ref => ref.evidenceKey && decisions[ref.tallyGuid]?.key === ref.evidenceKey)) return row;
+      const credited = refs.reduce((sum, ref) => sum + Math.round(Number(decisions[ref.tallyGuid].amount)*100),0)/100;
+      const eligible = Number(row.creditAmount || 0);
+      const remaining = Math.max(0,Math.round((eligible-credited)*100)/100);
+      row.reviewedCredit = { credited, eligible, remaining };
+      row.alreadyCredited = credited.toFixed(2);
+      row.reviewMessage = credited > eligible ? "Review excess credit." : remaining > 0 ? "Confirmed credit applied. Review the remaining balance." : eligible > 0 ? "Fully credited." : "No additional cash discount earned.";
+      row.status = credited === eligible && credited > 0 ? "credited" : "reviewed_balance";
+      return row;
+    }
     // One invoice (the Credit Note page opens its check in place): only that
     // invoice's row and Credit Note, not the whole period.
     if (invoiceGuid) {
@@ -60,7 +79,7 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
         if (latestError) throw latestError;
         creditNote.whatsapp = latest?.[0] ? { status: String(latest[0].status), sentAt: latest[0].sent_at ?? null } : null;
       }
-      return { single: { row, creditNote } } as const;
+      return { single: { row: row ? annotate(row) : null, creditNote } } as const;
     }
 
     if (!candidates || !notes || !messageResult) throw new Error("Cash Discount lists were not loaded.");
@@ -72,7 +91,7 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
     const allResults = (Array.isArray(settlementResults) ? settlementResults : []) as Array<Record<string, unknown>>;
     // Checks saved before these fields existed: drop not-eligible rows (kept as
     // a count), and derive the invoice period and customer groups here.
-    const results = allResults.filter(keepCdSettlementRow);
+    const results = allResults.filter(keepCdSettlementRow).map(annotate);
     if (typeof totals.notEligibleCount !== "number") totals.notEligibleCount = allResults.length - results.length;
     if (typeof totals.invoicesChecked !== "number") totals.invoicesChecked = allResults.length;
     if (!totals.invoicePeriod && run?.period_start && run.period_end) {
