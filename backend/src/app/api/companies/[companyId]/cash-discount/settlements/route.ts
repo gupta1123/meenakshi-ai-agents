@@ -44,11 +44,12 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
       row.gstDeadlinePassed = typeof row.gstLastDate === "string" && row.gstLastDate < new Date(Date.now()+19800000).toISOString().slice(0,10);
       const refs = Array.isArray(row.creditNoteReferences) ? row.creditNoteReferences.filter(ref => ref.purpose !== "adjustment" || ref.reviewReason) : [];
       const decisions = byInvoice.get(row.invoiceGuid);
-      if (!refs.length || !decisions || !refs.every(ref => ref.evidenceKey && decisions[ref.tallyGuid]?.key === ref.evidenceKey)) return row;
+      if (!refs.length || !decisions || Object.keys(decisions).length !== refs.length || !refs.every(ref => ref.evidenceKey && decisions[ref.tallyGuid]?.key === ref.evidenceKey)) return row;
       const credited = refs.reduce((sum, ref) => sum + Math.round(Number(decisions[ref.tallyGuid].amount)*100),0)/100;
       const eligible = Number(row.creditAmount || 0);
       const remaining = Math.max(0,Math.round((eligible-credited)*100)/100);
-      row.reviewedCredit = { credited, eligible, remaining };
+      const amountsByNote = Object.fromEntries(refs.map(ref => [ref.tallyGuid, Number(decisions[ref.tallyGuid].amount)]));
+      row.reviewedCredit = { credited, eligible, remaining, amountsByNote };
       row.alreadyCredited = credited.toFixed(2);
       row.reviewMessage = credited > eligible ? "Review excess credit." : remaining > 0 ? "Confirmed credit applied. Review the remaining balance." : eligible > 0 ? "Fully credited." : "No additional cash discount earned.";
       row.status = credited === eligible && credited > 0 ? "credited" : "reviewed_balance";

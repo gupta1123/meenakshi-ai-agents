@@ -32,7 +32,7 @@ const NO_GROUP = "__no_group__";
 type Category = "full_payment" | "discounted_payment" | "over_ninety_percent" | "awaiting_payment" | "not_eligible" | "needs_review";
 export type CdSettlementRow = {
   companyId?: string; reviewRunId?: string;
-  reviewedCredit?: { eligible:number; credited:number; remaining:number };
+  reviewedCredit?: { eligible:number; credited:number; remaining:number; amountsByNote?: Record<string,number> };
   customerName: string; invoiceGuid: string; invoiceNumber: string | null; invoiceDate: string;
   segmentLabel: string; windowWorkingDays: number; windowDeadline: string; windowOpen: boolean;
   invoiceAmount: string; eligibleTonnes: string; amountPerTonne: string; discountAmount: string; discountedTarget: string;
@@ -524,12 +524,26 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
       const openNote = openRow ? data?.creditNotes[openRow.invoiceGuid] : undefined;
       const openCandidate = openRow ? candidateByInvoice.get(openRow.invoiceGuid) : undefined;
       const openCanCreate = Boolean(openRow && creatableCandidate(openRow));
-      const review = async (action: "confirm"|"issue", decisions?: Record<string,{key:string;amount:string;reason:string}>) => {
+      const review = async (action: "confirm"|"issue", decisions?: Record<string,{key:string;amount:string;reason:string}>, remaining?: number) => {
         if (!openRow) return;
         const token=await accessToken();
         if (!token) throw new Error("Sign in to review this invoice.");
-        await apiRequest(token, `/api/companies/${openRow.companyId ?? company.id}/cash-discount/settlements/review`, {
-          method:"POST",headers:{"Idempotency-Key":idempotencyKey()},body:jsonBody({action,invoice:openRow.invoiceGuid,runId:openRow.reviewRunId,remaining:openRow.reviewedCredit?.remaining,decisions})});
+        const path = `/api/companies/${openRow.companyId ?? company.id}/cash-discount/settlements/review`;
+        const submit = (step: "confirm" | "issue") => apiRequest(token, path, {
+          method: "POST",
+          headers: { "Idempotency-Key": idempotencyKey() },
+          body: jsonBody({ action: step, invoice: openRow.invoiceGuid, runId: openRow.reviewRunId, remaining, decisions }),
+        });
+        if (action === "issue" && decisions) {
+          await submit("confirm");
+          try {
+            await submit("issue");
+          } finally {
+            await load();
+          }
+          return;
+        }
+        await submit(action);
         await load();
       };
       return <CdInvoicePanel key={openRow?.invoiceGuid} onReview={isFinanceApprover || isAdministrator ? review : undefined} allowBalancePosting={postingEnabled && isAdministrator && !requiresRecheck} row={openRow} note={openNote} calendar={calendar} canCreate={openCanCreate} busy={Boolean(openCandidate && busyId === openCandidate.id)} companyName={company.tally_company_name} onCreate={() => { if (openRow && openCandidate) void createCreditNote(openRow, openCandidate.id); }} onClose={() => setOpenGuid(null)} />;
