@@ -137,3 +137,5 @@
 .failure { display: grid; justify-items: start; gap: 8px; width: 100%; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .failure p { margin: 0; font-size: .76rem; line-height: 1.5; overflow-wrap: anywhere; }
 .failure details { width: 100%; }
+
+.treatment { padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--ink); font: inherit; }

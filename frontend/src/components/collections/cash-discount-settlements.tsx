@@ -38,7 +38,7 @@ export type CdSettlementRow = {
   invoiceAmount: string; eligibleTonnes: string; amountPerTonne: string; discountAmount: string; discountedTarget: string;
   paidByDeadline: string; paidToDate: string; alreadyCredited: string; creditAmount: string;
   invoiceAmountDue?: string; adjustmentByDeadline?: string; creditNoteReviewRequired?: boolean;
-  creditNoteReferences?: Array<{ evidenceKey?: string; narration?:string; allocationDetails?:Array<{bill:string;amount:string}>; tallyGuid: string; voucherNumber: string | null; voucherDate: string; amount: string; noteAmount?: string; purpose?: string; matchedBy?: string; reviewReason?: string | null }>;
+  creditNoteReferences?: Array<{ canClassifyPurpose?: boolean; evidenceKey?: string; narration?:string; allocationDetails?:Array<{bill:string;amount:string}>; tallyGuid: string; voucherNumber: string | null; voucherDate: string; amount: string; noteAmount?: string; purpose?: string; matchedBy?: string; reviewReason?: string | null }>;
   category: Category; status: string; gstLastDate: string; gstDeadlinePassed: boolean;
   paymentCount: number; latestPaymentDate: string | null; reviewMessage: string | null;
   customerGroup?: string | null;
@@ -483,6 +483,9 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
           const note = data?.creditNotes[row.invoiceGuid];
           const candidate = candidateByInvoice.get(row.invoiceGuid);
           const canCreate = Boolean(creatableCandidate(row));
+          const linked = row.creditNoteReferences?.find(ref => ref.canClassifyPurpose);
+          const likelyCredit = linked && /discount/i.test(linked.narration ?? "") && Number(linked.amount) >= Number(row.discountAmount);
+
           return <article key={row.invoiceGuid} className="cd-row-clickable" onClick={(event) => { if (!(event.target as HTMLElement).closest("button, input")) setOpenGuid(row.invoiceGuid); }}>
             <div className={selectablePageIds.length ? "cd-select-cell" : undefined}>{selectablePageIds.length > 0 && <span className="cd-row-check">{canCreate && <input type="checkbox" aria-label={`Select ${row.customerName} invoice ${row.invoiceNumber ?? ""}`} disabled={bulkCreating || (!selectedIds.includes(candidate!.id) && selectedIds.length >= 25)} checked={selectedIds.includes(candidate!.id)} onChange={() => toggleSelected(candidate!.id)} />}</span>}<strong>{row.customerName}</strong><small>Inv {row.invoiceNumber ?? "—"} · {shortDate(row.invoiceDate)} · {formatMoney(row.invoiceAmount)}</small>{((row.customerGroup && groupFilter === "all") || tab === "other" || tab === "all") && <span className="cd-row-tags">{row.customerGroup && groupFilter === "all" && <span className="cd-tag">{row.customerGroup}</span>}{(tab === "other" || tab === "all") && <span className={`cd-tag is-${row.category}`}>{CATEGORY_TAG[row.category] ?? row.category.replaceAll("_", " ")}</span>}</span>}</div>
             <div><strong>{row.windowWorkingDays} days</strong><small>due {shortDate(row.windowDeadline)}{row.windowOpen ? " · still open" : ""}</small></div>
@@ -492,6 +495,8 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
             <div className="cd-settlement-note">
               {note?.status === "created_verified" ? <StatusBadge status="created_verified">CN {note.verified_voucher_number ?? "created"}</StatusBadge>
                 : note && ["queued", "sending"].includes(note.status) ? <StatusBadge status={note.progress?.stage === "queued" || !note.progress ? "queued" : "posting"}>{note.progress?.label ?? "Waiting for Tally…"}</StatusBadge>
+                : row.reviewedCredit?.remaining === 0 && row.reviewedCredit.credited > 0 ? <small>Already credited · ₹0 remaining</small>
+                : !row.reviewedCredit && linked ? <small>{likelyCredit ? "Likely already credited" : "Discount type unconfirmed"} · Review CN {linked.voucherNumber}</small>
                 : row.reviewedCredit ? <small>{row.reviewMessage} {row.reviewedCredit.remaining > 0 ? formatMoney(row.reviewedCredit.remaining) + " remaining" : ""}</small> : row.status === "credited" ? <StatusBadge status="created_verified">Already credited{row.creditNoteReferences?.find(ref => ref.purpose === "cash_discount")?.voucherNumber ? ` ? CN ${row.creditNoteReferences.find(ref => ref.purpose === "cash_discount")?.voucherNumber}` : ""}</StatusBadge>
                 : canCreate ? <Button className="button-secondary" disabled={busyId === candidate!.id} onClick={() => void createCreditNote(row, candidate!.id)}>{busyId === candidate!.id ? "Queuing…" : `Create ₹${Number(row.creditAmount).toLocaleString("en-IN")}`}</Button>
                 : requiresRecheck ? null

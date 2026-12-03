@@ -43,6 +43,13 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
       row.reviewRunId = run?.id;
       row.gstDeadlinePassed = typeof row.gstLastDate === "string" && row.gstLastDate < new Date(Date.now()+19800000).toISOString().slice(0,10);
       const refs = Array.isArray(row.creditNoteReferences) ? row.creditNoteReferences.filter(ref => ref.purpose !== "adjustment" || ref.reviewReason) : [];
+      // A later adjustment cannot change what was paid by the discount deadline.
+      for (const ref of refs) {
+        ref.canClassifyPurpose = ref.purpose === "unclear" && ["bill_reference", "invoice_guid"].includes(ref.matchedBy)
+          && ref.reviewReason === "Check whether this Credit Note is Cash Discount or another adjustment."
+          && Number(ref.amount) > 0 && Number(ref.amount) <= Number(ref.noteAmount)
+          && typeof row.windowDeadline === "string" && ref.voucherDate > row.windowDeadline;
+      }
       const decisions = byInvoice.get(row.invoiceGuid);
       if (!refs.length || !decisions || Object.keys(decisions).length !== refs.length || !refs.every(ref => ref.evidenceKey && decisions[ref.tallyGuid]?.key === ref.evidenceKey)) return row;
       const credited = refs.reduce((sum, ref) => sum + Math.round(Number(decisions[ref.tallyGuid].amount)*100),0)/100;

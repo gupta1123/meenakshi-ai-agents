@@ -71,6 +71,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const [reviewError,setReviewError]=useState("");
   const [amounts,setAmounts]=useState<Record<string,string>>({});
 
+  const [choices,setChoices] = useState<Record<string,string>>({});
   const bill = Number(row.invoiceAmount);
   const paid = Number(row.paidByDeadline);
   const discount = Number(row.discountAmount);
@@ -97,21 +98,23 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const late = payments.filter(p=>!p.counted).reduce((sum,p)=>sum+Number(p.amount),0);
   const facts = `${exact(paid)} counted by ${shortDay(lastCounted?.date ?? deadline)}${late ? ` · ${exact(late)} received after the deadline` : ""}`;
   const refs=(row.creditNoteReferences??[]).filter(ref=>ref.purpose!=="adjustment" || ref.reviewReason);
-  const reviewable=row.creditNoteReviewRequired && refs.length>0 && refs.every(ref=>ref.purpose==="cash_discount");
+  const reviewable=row.creditNoteReviewRequired && refs.length>0 && refs.every(ref=>ref.purpose==="cash_discount" || ref.canClassifyPurpose);
+  const classifying = refs.some(ref => ref.canClassifyPurpose);
   const resolved=row.reviewedCredit;
   const amountFor = (ref: typeof refs[number]) => amounts[ref.tallyGuid] ?? "";
   const validAmounts = refs.every(ref => {
     const value = amountFor(ref);
+    if (ref.canClassifyPurpose && choices[ref.tallyGuid] === "part" && !(Number(value) > 0 && Number(value) < Number(ref.amount))) return false;
     return /^\d{1,13}(?:\.\d{1,2})?$/.test(value) && Number(value) <= Number(ref.noteAmount);
   });
   const entered = refs.reduce((sum, ref) => sum + Math.round(Number(amountFor(ref)) * 100), 0) / 100;
   const remaining = Math.max(0, Math.round((credit - entered) * 100) / 100);
-  const canIssueWithReview = !row.gstDeadlinePassed && allowBalancePosting && (!note || ["failed","cancelled"].includes(note.status)) && validAmounts && remaining > 0;
+  const canIssueWithReview = !classifying && !row.gstDeadlinePassed && allowBalancePosting && (!note || ["failed","cancelled"].includes(note.status)) && validAmounts && remaining > 0;
   async function act(action:"confirm"|"issue") {
     if(!onReview || reviewBusy)return;
     setReviewBusy(true);setReviewError("");
     try{
-      const decisions=Object.fromEntries(refs.map(ref=>[ref.tallyGuid,{key:ref.evidenceKey??"",amount:amountFor(ref),reason:Number(amountFor(ref))===0 ? "Finance confirmed none of this note applies to this invoice." : ""}]));
+      const decisions=Object.fromEntries(refs.map(ref=>[ref.tallyGuid,{key:ref.evidenceKey??"",amount:amountFor(ref),reason:ref.canClassifyPurpose ? choices[ref.tallyGuid] : Number(amountFor(ref))===0 ? "Finance confirmed none of this note applies to this invoice." : ""}]));
       await onReview(action, resolved ? undefined : decisions, resolved?.remaining ?? remaining);
     }catch(e){setReviewError(e instanceof Error?e.message:"Review could not be saved.");}
     finally{setReviewBusy(false);}
@@ -133,7 +136,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const failed = note?.status === "failed";
   const created = note?.status === "created_verified";
   const pending = note && ["queued", "sending"].includes(note.status);
-  const canIssueBalance = Boolean(resolved && resolved.remaining > 0 && !row.gstDeadlinePassed && allowBalancePosting && onReview);
+  const canIssueBalance = Boolean(!classifying && resolved && resolved.remaining > 0 && !row.gstDeadlinePassed && allowBalancePosting && onReview);
   const canRetry = canCreate || canIssueBalance;
   const failureHelp = /active Tally company does not match/i.test(note?.failure_reason ?? "")
     ? `Open the invoice’s financial-year books for ${companyName} in Tally.`
@@ -168,6 +171,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
               <span>{note!.verified_at ? `Created in Tally ${shortDay(note!.verified_at)}` : "Created in Tally"} · <span data-sent={Boolean(whatsapp && ["sent", "delivered", "read"].includes(whatsapp.status))}>{whatsappLabel}</span></span>
             </div>
             : note && ["queued", "sending"].includes(note.status) ? <StatusBadge status={note.progress?.stage === "queued" || !note.progress ? "queued" : "posting"}>{note.progress?.label ?? "Waiting for Tally…"}</StatusBadge>
+            : showRemaining && classifying && !row.gstDeadlinePassed ? <span className={styles.noteHint}>Balance confirmed. Check the classified note in Tally before issuing further credit.</span>
             : showRemaining && row.gstDeadlinePassed ? <span className={styles.noteHint}>Commercial posting pending verification.</span>
             : covered ? <StatusBadge status="created_verified">Already credited in Tally</StatusBadge>
             : <span className={row.gstDeadlinePassed ? styles.warn : styles.noteHint}>{row.gstDeadlinePassed ? `GST deadline passed ${longDate(row.gstLastDate)}` : `Create by ${longDate(row.gstLastDate)}`}</span>}
@@ -185,18 +189,32 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
           {refs.map(ref=><div className={styles.reviewNote} key={ref.tallyGuid}>
             <details className={styles.details}><summary>CN {ref.voucherNumber}<span>{money(Number(ref.noteAmount))}</span></summary>
               <p>{longDate(ref.voucherDate)} · Note total {money(Number(ref.noteAmount))}</p>
-              <p>{ref.narration || ref.reviewReason}</p>
+              {(!ref.canClassifyPurpose || resolved) && <p>{ref.narration || ref.reviewReason}</p>}
               {ref.allocationDetails?.length ? <p>Applied in Tally to {ref.allocationDetails.map(a=>`${a.bill} (${money(Math.abs(Number(a.amount)))})`).join(", ")}</p> : null}
             </details>
             {resolved?.amountsByNote?.[ref.tallyGuid] !== undefined && <p>Confirmed for this invoice <strong>{money(resolved.amountsByNote[ref.tallyGuid])}</strong></p>}
-            {!resolved && onReview && ref.evidenceKey && <label className={styles.reviewLabel}>How much of CN {ref.voucherNumber} was for this invoice?
+            {ref.canClassifyPurpose && !resolved && <>
+              <p>{money(Number(ref.amount))} linked to this invoice · Cash discount amount unconfirmed</p>
+              <p>{ref.narration}</p>
+              {Number(ref.amount) > discount && <p>{money(Number(ref.amount) - discount)} above the calculated discount</p>}
+              {onReview && ref.evidenceKey && <label className={styles.reviewLabel}>Was CN {ref.voucherNumber} for cash discount?
+                <select className={styles.treatment} value={choices[ref.tallyGuid] ?? ""} onChange={e=>{
+                  const choice=e.target.value;
+                  setChoices({...choices,[ref.tallyGuid]:choice});
+                  setAmounts({...amounts,[ref.tallyGuid]:choice==="full" ? Number(ref.amount).toFixed(2) : choice==="other" ? "0" : ""});
+                }}>
+                  <option value="">Choose treatment</option><option value="full">Yes, full amount</option><option value="part">Only part</option><option value="other">Other adjustment</option>
+                </select>
+              </label>}
+            </>}
+            {!resolved && onReview && ref.evidenceKey && (!ref.canClassifyPurpose || choices[ref.tallyGuid]==="part") && <label className={styles.reviewLabel}>How much of CN {ref.voucherNumber} was for this invoice?
               <span className={styles.reviewInput}><span aria-hidden="true">₹</span><input type="number" min="0" max={ref.noteAmount} step="0.01" value={amountFor(ref)} onChange={e=>setAmounts({...amounts,[ref.tallyGuid]:e.target.value})}/></span>
             </label>}
-            {!resolved && onReview && ref.evidenceKey && <button className={styles.zeroCredit} type="button" onClick={()=>setAmounts({...amounts,[ref.tallyGuid]:"0"})}>Use ₹0 for this invoice</button>}
+            {!resolved && onReview && ref.evidenceKey && !ref.canClassifyPurpose && <button className={styles.zeroCredit} type="button" onClick={()=>setAmounts({...amounts,[ref.tallyGuid]:"0"})}>Use ₹0 for this invoice</button>}
           </div>)}
           {resolved && resolved.credited > resolved.eligible && <p className={styles.warn}>Excess credit {money(resolved.credited - resolved.eligible)}</p>}
           {resolved ? <><p>Eligible {money(resolved.eligible)} · Confirmed credit {money(resolved.credited)} · Remaining {money(resolved.remaining)}</p>
-            {resolved.remaining>0 && !row.gstDeadlinePassed && allowBalancePosting && onReview && (!note||note.status==="cancelled") && <Button disabled={reviewBusy} onClick={()=>void act("issue")}>Create credit note for {money(resolved.remaining)}</Button>}
+            {resolved.remaining>0 && !classifying && !row.gstDeadlinePassed && allowBalancePosting && onReview && (!note||note.status==="cancelled") && <Button disabled={reviewBusy} onClick={()=>void act("issue")}>Create credit note for {money(resolved.remaining)}</Button>}
           </> : onReview && refs.every(ref=>ref.evidenceKey) ? <>
             {validAmounts && <p className={styles.remaining} aria-live="polite">{remaining > 0 ? `${money(remaining)} remaining` : "Discount already covered"}</p>}
             <Button disabled={reviewBusy || !validAmounts} onClick={()=>void act(canIssueWithReview ? "issue" : "confirm")}>{canIssueWithReview ? `Create credit note for ${money(remaining)}` : validAmounts && remaining === 0 ? "Confirm already credited" : "Save confirmed amount"}</Button>
