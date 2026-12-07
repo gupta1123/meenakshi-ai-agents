@@ -345,7 +345,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
     setLinkHandled(true);
     if (rows.some((row) => row.invoiceGuid === linkedInvoice)) { setTab("all"); setOpenGuid(linkedInvoice); }
   }, [linkedInvoice, linkHandled, rows]);
-  const inTab = (row: CdSettlementRow) => tab === "all" ? true : tab === "other" ? !["full_payment", "over_ninety_percent", "discounted_payment"].includes(row.category) : row.category === tab;
+  const inTab = (row: CdSettlementRow) => tab === "all" ? true : tab === "other" ? ["awaiting_payment", "needs_review"].includes(row.category) : row.category === tab;
   const q = query.trim().toLowerCase();
   const segments = useMemo(() => [...new Set(rows.map((row) => row.segmentLabel).filter(Boolean))].sort(), [rows]);
   const candidateByInvoice = useMemo(() => new Map((data?.candidates ?? []).map((candidate) => [candidate.invoice_tally_guid, candidate])), [data?.candidates]);
@@ -379,7 +379,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   const showCards = groupFilter === "all" && !q && groupSummaries.length > 1;
   const visible = rows.filter(inTab).filter(matchesFilters).filter((row) => !q || row.customerName.toLowerCase().includes(q) || (row.invoiceNumber ?? "").toLowerCase().includes(q));
   const scopedRows = useMemo(() => groupFilter === "all" ? rows : rows.filter((row) => (row.customerGroup || NO_GROUP) === groupFilter), [rows, groupFilter]);
-  const counts = useMemo(() => Object.fromEntries(TABS.map((item) => [item.key, scopedRows.filter((row) => item.key === "all" ? true : item.key === "other" ? !["full_payment", "over_ninety_percent", "discounted_payment"].includes(row.category) : row.category === item.key).length])), [scopedRows]);
+  const counts = useMemo(() => Object.fromEntries(TABS.map((item) => [item.key, scopedRows.filter((row) => item.key === "all" ? true : item.key === "other" ? ["awaiting_payment", "needs_review"].includes(row.category) : row.category === item.key).length])), [scopedRows]);
   // Still to create: has a Credit Note amount, not yet credited, GST deadline not passed.
   const pendingAmount = (key: Tab) => scopedRows.filter(row => key === "all" || row.category === key).reduce((total,row) => {
     const note=data?.creditNotes[row.invoiceGuid];
@@ -491,7 +491,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
             <div><strong>{row.windowWorkingDays != null ? `${row.windowWorkingDays} days` : "Deadline"}</strong><small>due {shortDate(row.windowDeadline)}{row.windowOpen ? " · still open" : ""}</small></div>
             <div><strong>{formatMoney(row.paidByDeadline)} <span className="cd-percent">{percentPaid(row).toFixed(1)}%</span></strong>
               <small>{row.category === "full_payment" ? "amount due, on time" : row.category === "discounted_payment" ? `target ${formatMoney(row.discountedTarget)}` : row.category === "over_ninety_percent" ? `short ${formatMoney(Number(row.invoiceAmountDue ?? row.invoiceAmount) - Number(row.paidByDeadline))}` : row.category === "awaiting_payment" ? `pay ${formatMoney(Math.max(0, Number(row.discountedTarget) - Number(row.paidByDeadline)))} by ${shortDate(row.windowDeadline)} for the discount` : (row.paymentCount ?? row.payments?.length) ? `${row.paymentCount ?? row.payments?.length} payment${(row.paymentCount ?? row.payments?.length) === 1 ? "" : "s"}` : "no payment"}{row.latestPaymentDate ? ` · last ${shortDate(row.latestPaymentDate)}` : ""}</small></div>
-            <div><strong>{formatMoney(row.discountAmount)}</strong><small>{formatTonnes(row.eligibleTonnes)} MT{row.amountPerTonne != null && ` × ₹${Number(row.amountPerTonne).toLocaleString("en-IN")}/MT`}</small></div>
+            <div><strong>{formatMoney(row.category === "not_eligible" ? 0 : row.discountAmount)}</strong><small>{formatTonnes(row.eligibleTonnes)} MT{row.amountPerTonne != null && ` × ₹${Number(row.amountPerTonne).toLocaleString("en-IN")}/MT`}</small></div>
             <div className="cd-settlement-note">
               {note?.status === "created_verified" ? <StatusBadge status="created_verified">CN {note.verified_voucher_number ?? "created"}</StatusBadge>
                 : note && ["queued", "sending"].includes(note.status) ? <StatusBadge status={note.progress?.stage === "queued" || !note.progress ? "queued" : "posting"}>{note.progress?.label ?? "Waiting for Tally…"}</StatusBadge>

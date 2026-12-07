@@ -161,7 +161,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
       <header className={styles.hero}>
         <div className={styles.heroTop}>
           <StatusBadge status={tone}>{badge}</StatusBadge>
-          <span className={styles.heroAmount}><small>{showRemaining ? "Remaining credit" : row.status === "credited" ? "Already given" : row.creditNoteReviewRequired ? "Calculated discount" : credit > 0 ? "Credit Note" : "Discount on offer"}</small><strong>{money(showRemaining ? resolved.remaining : row.status === "credited" ? Number(row.alreadyCredited) : credit > 0 ? credit : discount)}</strong></span>
+          <span className={styles.heroAmount}><small>{showRemaining ? "Remaining credit" : row.status === "credited" ? "Already given" : row.creditNoteReviewRequired ? "Calculated discount" : row.category === "not_eligible" ? "Discount earned" : credit > 0 ? "Credit Note" : "Discount on offer"}</small><strong>{money(showRemaining ? resolved.remaining : row.status === "credited" ? Number(row.alreadyCredited) : row.category === "not_eligible" ? 0 : credit > 0 ? credit : discount)}</strong></span>
         </div>
         <p className={styles.heroFacts}>{facts}</p>
         {result && !reviewable && <p className={styles.heroContext}>{result}</p>}
