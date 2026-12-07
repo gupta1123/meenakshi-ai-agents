@@ -117,9 +117,9 @@ test("Cash Discount reads on-account credit and the opening on-account balance",
   const sales = "<VOUCHER><GUID>sales-41</GUID><DATE>20250401</DATE><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME><VOUCHERNUMBER>MUI/0041</VOUCHERNUMBER><PARTYLEDGERNAME>Venkateswara Hardwares</PARTYLEDGERNAME><VOUCHERAMOUNT>-100000</VOUCHERAMOUNT>"
     + "<ALLLEDGERENTRIES.LIST><LEDGERNAME>Venkateswara Hardwares</LEDGERNAME><AMOUNT>-100000</AMOUNT><BILLALLOCATIONS.LIST><NAME>MUI/0041</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-100000</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>"
     + "<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>Steel</STOCKITEMNAME><BILLEDQTY>10 MT</BILLEDQTY><AMOUNT>84746</AMOUNT></ALLINVENTORYENTRIES.LIST></VOUCHER>";
-  const receipt = "<VOUCHER><GUID>receipt-25</GUID><DATE>20250403</DATE><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME><VOUCHERNUMBER>25</VOUCHERNUMBER><PARTYLEDGERNAME>Venkateswara Hardwares</PARTYLEDGERNAME>"
-    + "<ALLLEDGERENTRIES.LIST><LEDGERNAME>Venkateswara Hardwares</LEDGERNAME><AMOUNT>85418</AMOUNT>"
-    + "<BILLALLOCATIONS.LIST><NAME>MUI/0041</NAME><BILLTYPE>Agst Ref</BILLTYPE><AMOUNT>84418</AMOUNT></BILLALLOCATIONS.LIST>"
+  const receipt = "<VOUCHER><GUID>receipt-25</GUID><DATE>20250408</DATE><VOUCHERTYPENAME>Receipt</VOUCHERTYPENAME><VOUCHERNUMBER>25</VOUCHERNUMBER><PARTYLEDGERNAME>Venkateswara Hardwares</PARTYLEDGERNAME>"
+    + "<ALLLEDGERENTRIES.LIST><LEDGERNAME>Venkateswara Hardwares</LEDGERNAME><AMOUNT>101000</AMOUNT>"
+    + "<BILLALLOCATIONS.LIST><NAME>MUI/0041</NAME><BILLTYPE>Agst Ref</BILLTYPE><AMOUNT>100000</AMOUNT></BILLALLOCATIONS.LIST>"
     + "<BILLALLOCATIONS.LIST><NAME>On Account</NAME><BILLTYPE>On Account</BILLTYPE><AMOUNT>1000</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST></VOUCHER>";
   const ledger = "<LEDGER NAME=\"Venkateswara Hardwares\" RESERVEDNAME=\"\"><OPENINGBALANCE TYPE=\"Amount\">5971.00</OPENINGBALANCE>"
     + "<BILLALLOCATIONS.LIST><NAME>MUI/24-25/11903</NAME><OPENINGBALANCE TYPE=\"Amount\">-4512.00</OPENINGBALANCE></BILLALLOCATIONS.LIST></LEDGER>";
@@ -135,7 +135,7 @@ test("Cash Discount reads on-account credit and the opening on-account balance",
       dateFrom: "2025-04-01", dateTo: "2025-04-10", customers: [{ customerId: "vh", ledgerName: "Venkateswara Hardwares" }],
       eligibleStockItemNames: ["Steel"], unitConversions: [{ uomCode: "MT", tonnesPerUnit: "1" }],
     } } }, tally, null);
-    assert.deepEqual(evidence.customerCredits.map(({ date, amount }) => [date, amount]), [["2025-04-03", "1000"], ["2025-04-01", "10483"]],
+    assert.deepEqual(evidence.customerCredits.map(({ date, amount }) => [date, amount]), [["2025-04-08", "1000"], ["2025-04-01", "10483"]],
       "the receipt's On Account part, and the opening ₹5,971 Cr less the ₹4,512 Dr opening bill = ₹10,483 Cr on account");
     assert.equal(requests.filter((body) => body.includes("<TYPE>Ledger</TYPE>")).length, 1, "one small ledger request");
   } finally {

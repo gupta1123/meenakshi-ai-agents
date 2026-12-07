@@ -427,7 +427,7 @@ export async function completeCdSettlementRun(run: EvaluationRunRecord, batch: L
     invoicePeriod: { from: batch.dateFrom, to: (bootstrap.voucherScope as { invoiceDateTo?: string }).invoiceDateTo ?? batch.dateTo },
     settlementResults: actionable,
     excludedInvoices:allRows.filter(row=>!keepCdSettlementRow(row)).map(row=>Object.fromEntries(
-      ["customerId","customerName","invoiceGuid","invoiceNumber","invoiceDate","invoiceAmount","invoiceAmountDue","adjustmentByDeadline","eligibleTonnes","discountedTarget","discountAmount","paidByDeadline","onAccountCreditUsed","onAccountCreditAvailable","windowDeadline","status","category","reviewMessage","alreadyCredited","creditNoteReferences","payments","checkedAt","sourceRunId","sourceFingerprint","calculationVersion"].map(key=>[key,row[key]]))),
+      ["segmentLabel","windowWorkingDays","windowOpen","amountPerTonne","paymentCount","latestPaymentDate","paidToDate","creditAmount","gstLastDate","customerId","customerName","invoiceGuid","invoiceNumber","invoiceDate","invoiceAmount","invoiceAmountDue","adjustmentByDeadline","eligibleTonnes","discountedTarget","discountAmount","paidByDeadline","onAccountCreditUsed","onAccountCreditAvailable","windowDeadline","status","category","reviewMessage","alreadyCredited","creditNoteReferences","payments","checkedAt","sourceRunId","sourceFingerprint","calculationVersion"].map(key=>[key,row[key]]))),
   };
   const { error: snapshotError } = await supabase.rpc(customerScope?"replace_meenakshi_cd_settlement_snapshot_scoped":"replace_meenakshi_cd_settlement_snapshot", {
     ...(customerScope?{p_customer_tally_guids:customerScope}:{}),

@@ -237,15 +237,12 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
     ...(perMt ? { creditNotes: notesByInvoice.get(invoice.tallyGuid) ?? [] } : {}),
   }));
   // The ledger opening is the balance on the first day of the books (1 April),
-  // so it only applies when the check starts then. Read it only for customers
-  // with an invoice that payments alone did not clear.
+  // Only customers with invoices can use an opening balance. Later receipts
+  // against those invoices cannot establish what was free on their deadline.
   const customerCredits = [...onAccount];
   if (perMt && /-04-01$/.test(scope.dateFrom)) {
-    const short = new Set(invoiceResults.filter((invoice) => invoice.payments
-      .filter((payment) => payment.allocationType === "agst_ref")
-      .reduce((total, payment) => total.plus(new Decimal(payment.allocatedAmount || 0).abs()), new Decimal(0))
-      .lt(new Decimal(invoice.grossAmount).minus(1))).map((invoice) => invoice.customerId));
-    const needed = eligibleCustomers.filter((customer) => short.has(customer.customerId));
+    const invoiced = new Set(invoiceResults.map(invoice => invoice.customerId));
+    const needed = eligibleCustomers.filter(customer => invoiced.has(customer.customerId));
     if(needed.length)await context.betweenWindows?.();
     const openings = needed.length ? await openingOnAccount(needed, context) : new Map();
     for (const customer of needed) {

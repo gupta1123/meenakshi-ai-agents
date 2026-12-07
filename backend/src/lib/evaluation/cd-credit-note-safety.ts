@@ -2,7 +2,7 @@ import type { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { bridgeVersionIsOlder } from "@/lib/bridge";
 
 export const CD_CREDIT_NOTE_MATCHING_VERSION = 2;
-export const CD_CONNECTOR_MINIMUM = "0.7.4";
+export const CD_CONNECTOR_MINIMUM = "0.7.8";
 export const CD_RECHECK_MESSAGE = "The saved Cash Discount result needs verification of advances and existing Credit Notes. Open Cash Discount to start verification.";
 export function currentCdEvidence(matchingVersion: unknown, readerVersion: unknown) {
   return Number(matchingVersion) === CD_CREDIT_NOTE_MATCHING_VERSION && typeof readerVersion === "string"

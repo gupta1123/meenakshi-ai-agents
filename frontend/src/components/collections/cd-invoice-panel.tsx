@@ -94,9 +94,9 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const gst = Math.round((credit - taxable) * 100) / 100;
 
   // One line of facts, then one line of meaning.
-  const lastCounted = payments.filter(p=>p.counted).at(-1);
+  const latePayments = payments.filter(payment => !payment.counted);
   const late = payments.filter(p=>!p.counted).reduce((sum,p)=>sum+Number(p.amount),0);
-  const facts = `${exact(paid)} counted by ${shortDay(lastCounted?.date ?? deadline)}${late ? ` · ${exact(late)} received after the deadline` : ""}`;
+  const facts = `${exact(paid)} counted by ${shortDay(deadline)}${late ? ` · ${exact(late)} received after the deadline${latePayments.length === 1 ? ` on ${shortDay(latePayments[0].date)}` : ""}` : ""}`;
   const refs=(row.creditNoteReferences??[]).filter(ref=>ref.purpose!=="adjustment" || ref.reviewReason);
   const reviewable=row.creditNoteReviewRequired && refs.length>0 && refs.every(ref=>ref.purpose==="cash_discount" || ref.canClassifyPurpose);
   const classifying = refs.some(ref => ref.canClassifyPurpose);
@@ -186,6 +186,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
       </header>
         {reviewable && <section className={styles.review} aria-label="Review existing cash discount">
           <h3>{resolved ? "Confirmed credit notes" : "Existing credit review"}</h3>
+          {!resolved && refs.some(ref => ref.purpose === "cash_discount" && Number(ref.amount) === 0) && <p>The cash discount already given for this invoice is unclear. Check the bill allocations below.</p>}
           {refs.map(ref=><div className={styles.reviewNote} key={ref.tallyGuid}>
             <details className={styles.details}><summary>CN {ref.voucherNumber}<span>{money(Number(ref.noteAmount))}</span></summary>
               <p>{longDate(ref.voucherDate)} · Note total {money(Number(ref.noteAmount))}</p>
@@ -228,7 +229,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
         <dl className={styles.ledger}>
           <div><dt>Invoice total</dt><dd>{money(bill)}</dd></div>
           {Number(row.adjustmentByDeadline) > 0 && <div><dt>Other Credit Notes by the deadline</dt><dd>− {money(Number(row.adjustmentByDeadline))}</dd></div>}
-          <div><dt>Discount <small>{formatTonnes(row.eligibleTonnes)} MT × ₹{Number(row.amountPerTonne).toLocaleString("en-IN")}/MT</small></dt><dd>− {money(discount)}</dd></div>
+          <div><dt>Discount <small>{formatTonnes(row.eligibleTonnes)} MT{row.amountPerTonne != null && ` × ₹${Number(row.amountPerTonne).toLocaleString("en-IN")}/MT`}</small></dt><dd>− {money(discount)}</dd></div>
           <div className={styles.ledgerTotal}><dt>Amount due with discount</dt><dd>{money(target)}</dd></div>
         </dl>
         {(row.productLines?.length ?? 0) > 0 && <details className={styles.details}>
@@ -264,7 +265,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
 
       <section className={styles.section} aria-labelledby="cd-payment">
         <div className={styles.sectionHeading}>
-          <h3 id="cd-payment">Payment window · {row.windowWorkingDays} days</h3>
+          <h3 id="cd-payment">Payment window{row.windowWorkingDays != null && ` · ${row.windowWorkingDays} days`}</h3>
           <span>Deadline {shortDay(deadline)}{movedFor.length ? ` · moved past ${movedFor.map((item) => item.note ?? "an off day").join(", ")}` : ""}</span>
         </div>
         <ol className={styles.days} aria-label="Payments by day">

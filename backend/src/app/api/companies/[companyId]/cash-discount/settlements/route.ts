@@ -94,14 +94,14 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
     if (candidates.error) throw candidates.error;
     if (notes.error) throw notes.error;
     const summary = (run?.summary ?? {}) as Record<string, unknown>;
-    const { settlementResults, excludedInvoices: _excludedInvoices, ...totals } = summary;
-    void _excludedInvoices;
-    const allResults = (Array.isArray(settlementResults) ? settlementResults : []) as Array<Record<string, unknown>>;
-    // Checks saved before these fields existed: drop not-eligible rows (kept as
-    // a count), and derive the invoice period and customer groups here.
-    const results = allResults.filter(keepCdSettlementRow).map(annotate);
-    if (typeof totals.notEligibleCount !== "number") totals.notEligibleCount = allResults.length - results.length;
-    if (typeof totals.invoicesChecked !== "number") totals.invoicesChecked = allResults.length;
+    const { settlementResults, excludedInvoices, ...totals } = summary;
+    const allResults: Array<Record<string, unknown>> = [
+      ...(Array.isArray(settlementResults) ? settlementResults : []),
+      ...(Array.isArray(excludedInvoices) ? excludedInvoices : []),
+    ];
+    const results = allResults.map(annotate);
+    if (typeof totals.notEligibleCount !== "number") totals.notEligibleCount = results.filter(row => !keepCdSettlementRow(row)).length;
+    if (typeof totals.invoicesChecked !== "number") totals.invoicesChecked = results.length;
     if (!totals.invoicePeriod && run?.period_start && run.period_end) {
       const { data: version } = await supabase.from("scheme_versions").select("effective_to").eq("id", run.scheme_version_id).maybeSingle();
       const endDate = version?.effective_to && version.effective_to < run.period_end ? version.effective_to : run.period_end;
