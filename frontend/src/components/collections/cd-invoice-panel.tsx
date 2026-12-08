@@ -204,13 +204,13 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
         {unmatched && <p>Open {row.customerName} in Tally and check the receipt allocations against bill {row.billReference || row.invoiceNumber}. Correct any ambiguous bill reference before recalculating.</p>}
         {needsSourceReview && <>{refs.map(ref => <p key={ref.tallyGuid}>Check CN {ref.voucherNumber ?? "in Tally"} dated {longDate(ref.voucherDate)} for {money(Number(ref.noteAmount ?? ref.amount))}. Verify its discount ledger and the amount allocated to invoice {row.invoiceNumber}. Correct the voucher in Tally if either is wrong.</p>)}</>}
         {expired && <p>The payment window has closed. Refresh the saved result to include payments recorded through {longDate(deadline)}.</p>}
-        {unmatched && reviewCompanyId && row.customerId && <BillReviewEvidence companyId={reviewCompanyId} customerGuid={row.customerId} from={addDays(row.invoiceDate, -90)} to={addDays(deadline, 30)} kind="receipt" />}
+        {unmatched && reviewCompanyId && row.customerId && <BillReviewEvidence companyId={reviewCompanyId} customerGuid={row.customerId} from={addDays(row.invoiceDate, -90)} to={addDays(deadline, 30)} kind="receipt" reviewDate={row.invoiceDate} />}
         {recheck}
       </section>}
       {row.gstDeadlinePassed && !created && !pending && !covered && (!row.creditNoteReviewRequired || showRemaining) && credit > 0 && <section className={styles.section}>
         <h3>Commercial credit review</h3>
         <p>The GST posting window has closed. Finance must verify the commercial discount ledger and check existing credits before issuing any remaining amount.</p>
-        {reviewCompanyId && row.customerId && <BillReviewEvidence companyId={reviewCompanyId} customerGuid={row.customerId} from={row.invoiceDate} to={addDays(row.invoiceDate, 365)} kind="credit_note" />}
+        {reviewCompanyId && row.customerId && <BillReviewEvidence companyId={reviewCompanyId} customerGuid={row.customerId} from={row.invoiceDate} to={addDays(row.invoiceDate, 365)} kind="credit_note" reviewDate={deadline} />}
       </section>}
         {reviewable && <section className={styles.review} aria-label="Review existing cash discount">
           <h3>{resolved ? "Confirmed credit notes" : "Existing credit review"}</h3>

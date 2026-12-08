@@ -1678,7 +1678,7 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
           {missedChecks.length > 0 && <details className="tod-payment-counted">
             <summary>Review a settlement in Tally</summary>
             <p>Open the ledger for {whoFor}. Check the bill reference, date and amount on the receipt or credit note against each disputed invoice below. After any correction, verify the customer result for this quarter.</p>
-            {record.period_start && record.period_end && <BillReviewEvidence key={record.id} companyId={company.id} customerId={record.customer_id} from={record.period_start} to={new Date(Date.parse(record.period_end) + 90 * 86400000).toISOString().slice(0, 10)} kind="credit_note" />}
+            {record.period_start && record.period_end && <BillReviewEvidence key={record.id} companyId={company.id} customerId={record.customer_id} from={record.period_start} to={new Date(Date.parse(record.period_end) + 90 * 86400000).toISOString().slice(0, 10)} kind="credit_note" reviewDate={missedChecks.find(check => check.paidInFullOn)?.paidInFullOn ?? record.period_end} />}
             {canRefresh ? <Button className="button-secondary" disabled={busy || refreshIsActive} onClick={() => { setDrawerView("summary"); void action("refresh"); }}>Verify customer quarter</Button> : <p>An administrator can verify the quarter after Finance reviews the entries.</p>}
           </details>}
           <p className="tod-payment-rule">Counts only invoices paid in full within 25 days. A due date on a Sunday or holiday moves to the next working day.</p>

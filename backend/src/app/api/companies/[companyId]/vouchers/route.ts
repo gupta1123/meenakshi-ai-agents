@@ -89,9 +89,9 @@ export async function GET(request: Request, context: RouteContext) {
       return jsonWithCors(request, { vouchers: data.map(v => ({
         voucher_number: v.voucher_number, voucher_date: v.voucher_date, gross_amount: v.gross_amount,
         bills: allocations.slice(0, 500).filter(b => b.source_voucher_id === v.id).map(b => ({ reference: b.bill_reference, amount: b.allocated_amount }))
-      })), limited: data.length === limit || allocations.length > 500 });
+      })), customerId: partyId, limited: data.length === limit || allocations.length > 500 });
     }
-    return jsonWithCors(request, { vouchers: data ?? [] });
+    return jsonWithCors(request, { vouchers: data ?? [], ...(withBills ? { customerId: partyId } : {}) });
   } catch (error) {
     if (error instanceof MeenakshiAccessError) return jsonWithCors(request, { error: error.message }, { status: error.status });
     console.error("Could not list synced Tally vouchers:", error);
