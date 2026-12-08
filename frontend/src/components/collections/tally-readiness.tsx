@@ -3,9 +3,8 @@
 import { Building2, Cable, CheckCircle2, ChevronDown, CircleAlert, LoaderCircle, Monitor, PlugZap, RefreshCw, ServerCog, ShieldCheck, Unplug } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { apiBaseUrl, apiRequest, jsonBody } from "@/lib/api";
+import { apiBaseUrl, apiRequest, getFreshAccessToken, jsonBody } from "@/lib/api";
 import { detectLocalTallyConnector } from "@/lib/local-tally";
-import { supabase } from "@/lib/supabase";
 import { userFacingDetail, userFacingError } from "@/lib/user-copy";
 
 import { useCompany } from "./company-context";
@@ -93,8 +92,7 @@ function sinceLabel(value: string | null | undefined) {
 }
 
 async function token() {
-  const response = supabase ? await supabase.auth.getSession() : { data: { session: null } };
-  return response.data.session?.access_token ?? null;
+  return getFreshAccessToken();
 }
 
 // A Tally sync counts as current for 30 days (same as the backend). Judged

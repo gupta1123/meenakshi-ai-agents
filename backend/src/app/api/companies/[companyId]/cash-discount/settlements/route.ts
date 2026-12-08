@@ -14,31 +14,113 @@ export function OPTIONS(request: Request) { return optionsWithCors(request); }
  * Latest per-MT Cash Discount check (docs/CD_LOGIC.md): every checked invoice
  * with its category, plus the Credit Note status of each invoice.
  */
+function slimCdRow(row: Record<string, unknown>) {
+  const { payments: _payments, productLines: _productLines, ...rest } = row;
+  void _payments; void _productLines;
+  return rest;
+}
+
 /** One year-company's Cash Discount view (its latest saved check, invoices, Credit Notes). */
-async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null) {
+async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null, slim = false) {
     const supabase = createSupabaseAdminClient();
-    // The check, the candidates, the Credit Notes and the WhatsApp messages do not depend on each other.
-    const [runResult, candidates, notes, messageResult] = await Promise.all([
+    // Single-invoice fast path: try indexed cd_settlement_rows first before reading multi-MB run summary.
+    if (invoiceGuid) {
+      const [indexedRowResult, runMetaResult, reviewResult, noteResult] = await Promise.all([
+        supabase.from("cd_settlement_rows")
+          .select("run_id, row_data")
+          .eq("company_id", company.id).eq("invoice_guid", invoiceGuid)
+          .order("created_at", { ascending: false }).limit(1),
+        supabase.from("evaluation_runs")
+          .select("id")
+          .eq("company_id", company.id).eq("status", "completed").eq("summary->>cdDiscountBasis", "amount_per_tonne")
+          .order("completed_at", { ascending: false }).limit(1),
+        supabase.from("cd_invoice_credit_reviews")
+          .select("invoice_guid,decisions").eq("company_id", company.id).eq("invoice_guid", invoiceGuid),
+        supabase.from("cash_discount_debit_note_postings")
+          .select("id, status, amount, verified_voucher_number, verified_at, failure_reason, created_at")
+          .eq("company_id", company.id).eq("note_kind", "credit_note").eq("debit_note_snapshot->sourceInvoice->>guid", invoiceGuid)
+          .order("created_at", { ascending: false }).limit(1),
+      ]);
+      if (runMetaResult.error) throw runMetaResult.error;
+      if (reviewResult.error) throw reviewResult.error;
+      if (noteResult.error) throw noteResult.error;
+      const latestRunId = runMetaResult.data?.[0]?.id ?? null;
+      let row: Record<string, unknown> | null = null;
+      const indexed = !indexedRowResult.error ? indexedRowResult.data?.[0] : null;
+      if (indexed && (!latestRunId || indexed.run_id === latestRunId) && indexed.row_data && typeof indexed.row_data === "object") {
+        row = { ...(indexed.row_data as Record<string, unknown>) };
+      } else if (latestRunId) {
+        const { data: runWithSummary, error: summaryError } = await supabase.from("evaluation_runs")
+          .select("id, summary")
+          .eq("company_id", company.id).eq("id", latestRunId).maybeSingle();
+        if (summaryError) throw summaryError;
+        const source = (runWithSummary?.summary ?? {}) as { settlementResults?: Array<Record<string, unknown>>; excludedInvoices?: Array<Record<string, unknown>> };
+        const allRows = [...(source.settlementResults ?? []), ...(source.excludedInvoices ?? [])];
+        const found = allRows.find((item) => item.invoiceGuid === invoiceGuid) ?? null;
+        if (found) row = { ...found };
+      }
+      const byInvoice = new Map((reviewResult.data ?? []).map((review) => [review.invoice_guid, review.decisions]));
+      const annotateSingle = (item: Record<string, unknown>) => {
+        item.reviewRunId = latestRunId;
+        item.gstDeadlinePassed = typeof item.gstLastDate === "string" && item.gstLastDate < new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+        const refs = Array.isArray(item.creditNoteReferences) ? item.creditNoteReferences.filter((ref) => ref.purpose !== "adjustment" || ref.reviewReason) : [];
+        for (const ref of refs) {
+          ref.canClassifyPurpose = ref.purpose === "unclear" && ["bill_reference", "invoice_guid"].includes(ref.matchedBy)
+            && ref.reviewReason === "Check whether this Credit Note is Cash Discount or another adjustment."
+            && Number(ref.amount) > 0 && Number(ref.amount) <= Number(ref.noteAmount)
+            && typeof item.windowDeadline === "string" && typeof ref.voucherDate === "string" && Boolean(ref.evidenceKey);
+          ref.requiresAdjustmentRecheck = ref.canClassifyPurpose && typeof item.windowDeadline === "string" && ref.voucherDate <= item.windowDeadline;
+        }
+        const decisions = byInvoice.get(item.invoiceGuid);
+        if (!refs.length || !decisions || Object.keys(decisions).length !== refs.length || !refs.every((ref) => ref.evidenceKey && decisions[ref.tallyGuid]?.key === ref.evidenceKey)) return item;
+        const credited = refs.reduce((sum, ref) => sum + Math.round(Number(decisions[ref.tallyGuid].amount) * 100), 0) / 100;
+        const eligible = Number(item.creditAmount || 0);
+        const remaining = Math.max(0, Math.round((eligible - credited) * 100) / 100);
+        const amountsByNote = Object.fromEntries(refs.map((ref) => [ref.tallyGuid, Number(decisions[ref.tallyGuid].amount)]));
+        item.reviewedCredit = { credited, eligible, remaining, amountsByNote };
+        item.alreadyCredited = credited.toFixed(2);
+        item.reviewMessage = credited > eligible ? "Review excess credit." : remaining > 0 ? "Confirmed credit applied. Review the remaining balance." : eligible > 0 ? "Fully credited." : "No additional cash discount earned.";
+        item.status = credited === eligible && credited > 0 ? "credited" : "reviewed_balance";
+        return item;
+      };
+      if (row && row.customerGroup === undefined && row.customerId) {
+        const { data: customer } = await supabase.from("customers").select("customer_groups(name)")
+          .eq("company_id", company.id).eq("tally_ledger_guid", String(row.customerId)).maybeSingle();
+        const group = customer?.customer_groups as { name?: string } | { name?: string }[] | null | undefined;
+        row.customerGroup = (Array.isArray(group) ? group[0]?.name : group?.name) ?? null;
+      }
+      const creditNote = (noteResult.data?.[0] ?? null) as Record<string, unknown> | null;
+      if (creditNote) {
+        const { data: latest, error: latestError } = await supabase.from("notification_messages")
+          .select("status, sent_at, created_at").eq("company_id", company.id).eq("cash_discount_debit_note_posting_id", String(creditNote.id))
+          .order("created_at", { ascending: false }).limit(1);
+        if (latestError) throw latestError;
+        creditNote.whatsapp = latest?.[0] ? { status: String(latest[0].status), sentAt: latest[0].sent_at ?? null } : null;
+      }
+      return { single: { row: row ? annotateSingle(row) : null, creditNote } } as const;
+    }
+
+    // The check, candidates, Credit Notes, WhatsApp messages and credit reviews do not depend on each other.
+    const [runResult, candidates, notes, messageResult, reviewResult] = await Promise.all([
       supabase.from("evaluation_runs")
         .select("id, status, scheme_version_id, period_start, period_end, completed_at, created_at, summary")
         .eq("company_id", company.id).eq("status", "completed").eq("summary->>cdDiscountBasis", "amount_per_tonne")
         .order("completed_at", { ascending: false }).limit(1),
-      invoiceGuid ? null : supabase.from("cash_discount_recovery_candidates").select("id, invoice_tally_guid, status, remaining_recovery, settlement_category")
+      supabase.from("cash_discount_recovery_candidates").select("id, invoice_tally_guid, status, remaining_recovery, settlement_category")
         .eq("company_id", company.id).eq("current_snapshot", true).eq("candidate_kind", "settlement"),
-      invoiceGuid ? null : supabase.from("cash_discount_debit_note_postings").select("id, status, amount, verified_voucher_number, verified_at, failure_reason, created_at, invoice:debit_note_snapshot->sourceInvoice->>guid")
+      supabase.from("cash_discount_debit_note_postings").select("id, status, amount, verified_voucher_number, verified_at, failure_reason, created_at, invoice:debit_note_snapshot->sourceInvoice->>guid")
         .eq("company_id", company.id).eq("note_kind", "credit_note").order("created_at", { ascending: false }).limit(5000),
-      invoiceGuid ? null : supabase.from("notification_messages")
+      supabase.from("notification_messages")
         .select("cash_discount_debit_note_posting_id, status, sent_at, created_at")
         .eq("company_id", company.id).not("cash_discount_debit_note_posting_id", "is", null)
         .order("created_at", { ascending: false }).limit(5000),
+      supabase.from("cd_invoice_credit_reviews")
+        .select("invoice_guid,decisions").eq("company_id", company.id),
     ]);
     if (runResult.error) throw runResult.error;
+    if (reviewResult.error) throw reviewResult.error;
     const run = runResult.data?.[0] ?? null;
-
-    const { data: reviews, error: reviewError } = await supabase.from("cd_invoice_credit_reviews")
-      .select("invoice_guid,decisions").eq("company_id", company.id);
-    if (reviewError) throw reviewError;
-    const byInvoice = new Map((reviews ?? []).map(review => [review.invoice_guid, review.decisions]));
+    const byInvoice = new Map((reviewResult.data ?? []).map(review => [review.invoice_guid, review.decisions]));
     function annotate(row: Record<string,unknown>) {
       row.reviewRunId = run?.id;
       row.gstDeadlinePassed = typeof row.gstLastDate === "string" && row.gstLastDate < new Date(Date.now()+19800000).toISOString().slice(0,10);
@@ -62,33 +144,6 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
       row.reviewMessage = credited > eligible ? "Review excess credit." : remaining > 0 ? "Confirmed credit applied. Review the remaining balance." : eligible > 0 ? "Fully credited." : "No additional cash discount earned.";
       row.status = credited === eligible && credited > 0 ? "credited" : "reviewed_balance";
       return row;
-    }
-    // One invoice (the Credit Note page opens its check in place): only that
-    // invoice's row and Credit Note, not the whole period.
-    if (invoiceGuid) {
-      const source=(run?.summary??{}) as {settlementResults?:Array<Record<string,unknown>>;excludedInvoices?:Array<Record<string,unknown>>};
-      const allRows=[...(source.settlementResults??[]),...(source.excludedInvoices??[])];
-      const row = allRows.find((item) => item.invoiceGuid === invoiceGuid) ?? null;
-      if (row && row.customerGroup === undefined && row.customerId) {
-        const { data: customer } = await supabase.from("customers").select("customer_groups(name)")
-          .eq("company_id", company.id).eq("tally_ledger_guid", String(row.customerId)).maybeSingle();
-        const group = customer?.customer_groups as { name?: string } | { name?: string }[] | null | undefined;
-        row.customerGroup = (Array.isArray(group) ? group[0]?.name : group?.name) ?? null;
-      }
-      const { data: noteRows, error: noteError } = await supabase.from("cash_discount_debit_note_postings")
-        .select("id, status, amount, verified_voucher_number, verified_at, failure_reason, created_at")
-        .eq("company_id", company.id).eq("note_kind", "credit_note").eq("debit_note_snapshot->sourceInvoice->>guid", invoiceGuid)
-        .order("created_at", { ascending: false }).limit(1);
-      if (noteError) throw noteError;
-      const creditNote = (noteRows?.[0] ?? null) as Record<string, unknown> | null;
-      if (creditNote) {
-        const { data: latest, error: latestError } = await supabase.from("notification_messages")
-          .select("status, sent_at, created_at").eq("company_id", company.id).eq("cash_discount_debit_note_posting_id", String(creditNote.id))
-          .order("created_at", { ascending: false }).limit(1);
-        if (latestError) throw latestError;
-        creditNote.whatsapp = latest?.[0] ? { status: String(latest[0].status), sentAt: latest[0].sent_at ?? null } : null;
-      }
-      return { single: { row: row ? annotate(row) : null, creditNote } } as const;
     }
 
     if (!candidates || !notes || !messageResult) throw new Error("Cash Discount lists were not loaded.");
@@ -158,7 +213,7 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
       run: run ? { id: run.id, status: run.status, ruleVersionId: run.scheme_version_id, periodStart: run.period_start, periodEnd: run.period_end, completedAt: run.completed_at } : null,
       totals,
       requiresRecheck: !currentCdEvidence(totals.creditNoteMatchingVersion, totals.connectorVersion),
-      results,
+      results: slim ? results.map(slimCdRow) : results,
       candidates: candidates.data ?? [],
       creditNotes: noteByInvoice,
     } } as const;
@@ -169,24 +224,35 @@ export async function GET(request: Request, context: RouteContext) {
     const { companyId } = await context.params;
     if (!isUuid(companyId)) return jsonWithCors(request, { error: "Invalid company id." }, { status: 400 });
     const { company, organization } = await requireMeenakshiCompanyAccess(request, companyId, ["administrator", "finance_approver"]);
-    const invoiceGuid = new URL(request.url).searchParams.get("invoice");
-    // The years of a split Tally company are one company to the user: read every year and merge.
+    const url = new URL(request.url);
+    const invoiceGuid = url.searchParams.get("invoice");
+    const slim = url.searchParams.get("slim") === "1";
+    const fresh = url.searchParams.get("fresh") === "1";
+    const cacheHeader = fresh ? "no-store" : "private, max-age=10, stale-while-revalidate=30";
+    // The years of a split Tally company are one company to the user: read every year in parallel and merge.
     const members = await loadCompanyGroup(company.id, organization.id);
     const years = members.length ? members : [{ id: company.id, name: "", guid: "", booksFrom: null }];
     if (invoiceGuid) {
-      for (const year of [...years].reverse()) {
-        const loaded = await loadCompanyCd({ id: year.id }, invoiceGuid);
+      const reversed = [...years].reverse();
+      const loadedAll = await Promise.all(reversed.map((year) => loadCompanyCd({ id: year.id }, invoiceGuid)));
+      for (let i = 0; i < reversed.length; i += 1) {
+        const loaded = loadedAll[i];
         const single = "single" in loaded ? loaded.single : null;
-        if (single && (single.row || single.creditNote)) return jsonWithCors(request, { ...single, companyId: year.id }, { headers: { "Cache-Control": "no-store" } });
+        if (single && (single.row || single.creditNote)) {
+          return jsonWithCors(request, { ...single, companyId: reversed[i].id }, { headers: { "Cache-Control": cacheHeader } });
+        }
       }
-      return jsonWithCors(request, { row: null, creditNote: null }, { headers: { "Cache-Control": "no-store" } });
+      return jsonWithCors(request, { row: null, creditNote: null }, { headers: { "Cache-Control": cacheHeader } });
     }
+    const loadedYears = await Promise.all(years.map((year) => loadCompanyCd({ id: year.id }, null, slim)));
     const parts: CdPart[] = [];
-    for (const year of years) {
-      const loaded = await loadCompanyCd({ id: year.id }, null);
-      if ("full" in loaded) parts.push({ companyId: year.id, companyName: year.name, booksFrom: year.booksFrom, data: loaded.full as unknown as CdPart["data"] });
+    for (let i = 0; i < years.length; i += 1) {
+      const loaded = loadedYears[i];
+      if ("full" in loaded) {
+        parts.push({ companyId: years[i].id, companyName: years[i].name, booksFrom: years[i].booksFrom, data: loaded.full as unknown as CdPart["data"] });
+      }
     }
-    return jsonWithCors(request, mergeCdSettlements(parts), { headers: { "Cache-Control": "no-store" } });
+    return jsonWithCors(request, mergeCdSettlements(parts), { headers: { "Cache-Control": cacheHeader } });
   } catch (error) {
     if (error instanceof MeenakshiAccessError) return jsonWithCors(request, { error: error.message }, { status: error.status });
     console.error("Could not load Cash Discount settlements:", error);

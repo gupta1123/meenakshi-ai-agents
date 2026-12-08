@@ -210,6 +210,7 @@ export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, cus
         date: payment.receiptDate,
         amount: money(decimal(payment.allocatedAmount).abs()),
         counted: payment.receiptDate <= deadline,
+        ...(payment.receiptBankAmount ? { receiptBankAmount: payment.receiptBankAmount, receiptCreditOffset: payment.receiptCreditOffset } : {}),
       })).concat(creditUsed.gt(0) ? [{ voucherNumber: null, voucherType: "On-account credit", date: deadline, amount: money(creditUsed), counted: true }] : []),
       productLines: Array.isArray(invoice.productLines) ? invoice.productLines : [],
     };

@@ -15,7 +15,7 @@ export function useServerCheck(companyId: string, kind: "cd" | "tod", enabled: b
   callback.current = onSettled;
   const current = useRef<string | null>(null);
   useEffect(() => {
-    let disposed = false, busy = false;
+    let disposed = false, busy = false, consecutiveFailures = 0;
     const seen = new Set<string>();
     current.current = null;
     setState(null); setStopping(false); setError(null); setLooking(enabled);
@@ -28,13 +28,14 @@ export function useServerCheck(companyId: string, kind: "cd" | "tod", enabled: b
         if (!token) throw new Error("Sign in again to follow the server check.");
         let id = current.current;
         if (!id) {
-          const { jobs } = await apiRequest<{ jobs: ServerCheck[] }>(token, `/api/companies/${companyId}/check-jobs`, { cache: "no-store", timeoutMs: 10_000 });
+          const { jobs } = await apiRequest<{ jobs: ServerCheck[] }>(token, `/api/companies/${companyId}/check-jobs`, { cache: "no-store", timeoutMs: 20_000 });
           if (disposed) return;
           id = pickServerCheck(jobs, kind, seen)?.id ?? null;
         }
-        if (!id) { setState(null); return; }
+        if (!id) { consecutiveFailures = 0; setError(null); setState(null); return; }
         const next = await readServerCheck(token, companyId, id);
         if (disposed) return;
+        consecutiveFailures = 0;
         setError(null);
         if (next.phase) { current.current = id; setState(next); }
         else {
@@ -42,7 +43,10 @@ export function useServerCheck(companyId: string, kind: "cd" | "tod", enabled: b
           await callback.current(next);
         }
       } catch (cause) {
-        if (!disposed) setError(cause instanceof Error ? cause.message : "Could not follow the server check.");
+        consecutiveFailures += 1;
+        if (!disposed && consecutiveFailures >= 3) {
+          setError(cause instanceof Error ? cause.message : "Could not follow the server check.");
+        }
       } finally { busy = false; if (!disposed) setLooking(false); }
     };
     void poll();

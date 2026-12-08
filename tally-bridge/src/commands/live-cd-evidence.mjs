@@ -4,7 +4,7 @@ import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
 
 import { syncVouchers } from "./sync-vouchers.mjs";
-import { readContinuationAllocations } from "./continuation.mjs";
+import { readContinuationAllocations, readPriorContinuationAdvances } from "./continuation.mjs";
 import { buildCollectionExportXml, extractBlocks, getAttribute, getTagText, postTallyXml } from "../tally/xml.mjs";
 import { sourceSalesLedgerName } from "./voucher-ledgers.mjs";
 import { CREDIT_NOTE_MATCHING_VERSION, allocationCustomer, creditNoteEvidence, creditNotePurpose, customerForVoucher, matchCreditNotes } from "./credit-note-matching.mjs";
@@ -217,6 +217,13 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
     makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays }) => ({ ...scope, dateFrom, dateTo, customers: eligibleCustomers, cursor: at, chunkDays }),
   });
   allocations.push(...continued.allocations);
+  // Prior-FY advances drawn by early-year (e.g. April) invoices in this company.
+  const priorAdvances = await readPriorContinuationAdvances({
+    command, scope, context, customers: eligibleCustomers, includeJournals: perMt,
+    invoices, currentAllocations: allocations,
+    makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays }) => ({ ...scope, dateFrom, dateTo, customers: eligibleCustomers, cursor: at, chunkDays }),
+  });
+  allocations.push(...priorAdvances.allocations);
   const unresolvedInvoices = new Set();
   const paymentsByInvoice = matchPayments(invoices, allocations, unresolvedInvoices);
   const notesByInvoice = perMt ? matchCreditNotes(invoices, creditNotes, eligibleCustomers) : new Map();

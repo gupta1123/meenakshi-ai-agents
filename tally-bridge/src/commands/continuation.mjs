@@ -1,5 +1,6 @@
 import { syncVouchers } from "./sync-vouchers.mjs";
 import { settlementAllocations } from "./payment-matching.mjs";
+import { creditNoteEvidence } from "./credit-note-matching.mjs";
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_CONTINUATION_CHUNKS = 12;
@@ -19,19 +20,21 @@ const CHUNK_DAYS = 10;
  * It never guesses: if the next-year company is named but not open on the server,
  * the check stops and says so, because carrying on would repeat the wrong answer.
  */
-export async function readContinuationAllocations({ command, scope, context, customers, includeJournals, makeScope, read = syncVouchers }) {
+export async function readContinuationAllocations({ command, scope, context, customers, includeJournals, includeCreditNotes = false, makeScope, read = syncVouchers }) {
   const continuation = scope?.continuation;
-  if (!continuation || typeof continuation !== "object") return { allocations: [], status: "none" };
+  const emptyNotes = includeCreditNotes ? { creditNotes: [] } : {};
+  if (!continuation || typeof continuation !== "object") return { allocations: [], ...emptyNotes, status: "none" };
   const { company, dateFrom, dateTo } = continuation;
-  if (!company || !DATE.test(String(dateFrom)) || !DATE.test(String(dateTo)) || dateTo < dateFrom) return { allocations: [], status: "none" };
+  if (!company || !DATE.test(String(dateFrom)) || !DATE.test(String(dateTo)) || dateTo < dateFrom) return { allocations: [], ...emptyNotes, status: "none" };
   // A PC connector has one Tally program and no router: it cannot reach another company.
-  if (!context.resolveTarget) return { allocations: [], status: "unavailable_on_pc_connector", dateFrom, dateTo };
+  if (!context.resolveTarget) return { allocations: [], ...emptyNotes, status: "unavailable_on_pc_connector", dateFrom, dateTo };
   const target = await context.resolveTarget(company).catch(() => null);
   if (!target) {
     throw Object.assign(new Error(`The next year's Tally company (${company.name || "unnamed"}) is not open on the server, so payments made after the year end cannot be checked. Open it in Tally, then check again.`), { failingStep: "tally_read" });
   }
   const source = { ...context, config: target.config, activeCompany: target.activeCompany };
   const allocations = [];
+  const creditNotes = [];
   let cursor = dateFrom;
   let chunks = 0;
   let vouchersScanned = 0;
@@ -42,7 +45,59 @@ export async function readContinuationAllocations({ command, scope, context, cus
     const result = await read({ ...command, payload: { ...command.payload, syncRunId: command.payload?.voucherSyncRunId, requestedScope: makeScope({ cursor, dateFrom, dateTo, chunkDays: CHUNK_DAYS }) } }, source);
     chunks += 1;
     vouchersScanned += result.vouchers.length;
-    for (const voucher of result.vouchers) allocations.push(...settlementAllocations(voucher, customers, includeJournals));
+    for (const voucher of result.vouchers) {
+      allocations.push(...settlementAllocations(voucher, customers, includeJournals));
+      if (includeCreditNotes && voucher.voucherKind === "credit_note" && voucher.status === "posted") {
+        creditNotes.push(creditNoteEvidence(voucher));
+      }
+    }
+    cursor = result.cursorTo;
+  }
+  return { allocations, ...(includeCreditNotes ? { creditNotes } : {}), status: "read", dateFrom, dateTo, chunks, vouchersScanned };
+}
+
+/**
+ * Advances / New Ref credits created near the end of the PREVIOUS financial year
+ * (e.g., March receipt drawn by an April invoice in the new FY company).
+ * Only reads when at least one current-year invoice has an unmatched advanceDraw.
+ */
+export async function readPriorContinuationAdvances({ command, scope, context, customers, includeJournals, makeScope, invoices, currentAllocations, read = syncVouchers }) {
+  const prior = scope?.priorContinuation;
+  if (!prior || typeof prior !== "object") return { allocations: [], status: "none" };
+  const { company, dateFrom, dateTo } = prior;
+  if (!company || !DATE.test(String(dateFrom)) || !DATE.test(String(dateTo)) || dateTo < dateFrom) return { allocations: [], status: "none" };
+  const refKey = (customerId, ref) => `${customerId}|${String(ref ?? "").trim().toLowerCase()}`;
+  const knownAdvances = new Set(
+    (currentAllocations ?? [])
+      .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference)
+      .map((a) => refKey(a.customerId, a.billReference)),
+  );
+  const needsPrior = (invoices ?? []).some((inv) =>
+    (inv.advanceDraws ?? []).some((draw) => draw.billReference && !knownAdvances.has(refKey(inv.customerId, draw.billReference))),
+  );
+  if (!needsPrior) return { allocations: [], status: "not_needed" };
+  if (!context.resolveTarget) return { allocations: [], status: "unavailable_on_pc_connector", dateFrom, dateTo };
+  const target = await context.resolveTarget(company).catch(() => null);
+  if (!target) return { allocations: [], status: "company_not_open", dateFrom, dateTo };
+  const source = { ...context, config: target.config, activeCompany: target.activeCompany };
+  const allocations = [];
+  let cursor = dateFrom;
+  let chunks = 0;
+  let vouchersScanned = 0;
+  while (cursor) {
+    await context.betweenWindows?.();
+    if (context.isCancelled?.()) throw new Error("This check was stopped.");
+    if (chunks >= MAX_CONTINUATION_CHUNKS) break;
+    const result = await read({ ...command, payload: { ...command.payload, syncRunId: command.payload?.voucherSyncRunId, requestedScope: makeScope({ cursor, dateFrom, dateTo, chunkDays: CHUNK_DAYS }) } }, source);
+    chunks += 1;
+    vouchersScanned += result.vouchers.length;
+    for (const voucher of result.vouchers) {
+      for (const allocation of settlementAllocations(voucher, customers, includeJournals)) {
+        if (["advance", "new_ref"].includes(allocation.allocationType) && allocation.billReference) {
+          allocations.push(allocation);
+        }
+      }
+    }
     cursor = result.cursorTo;
   }
   return { allocations, status: "read", dateFrom, dateTo, chunks, vouchersScanned };

@@ -31,7 +31,6 @@ export function CompanyProvider({ bootstrap, initialCompanyId, children }: { boo
     if (yearRef.current === id) return;
     yearRef.current = id;
     setYearOverride(id);
-    setCompanyKey((key) => key + 1);
   }, []);
 
   useEffect(() => {

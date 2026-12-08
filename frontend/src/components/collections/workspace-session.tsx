@@ -3,8 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 
-import { apiRequest } from "@/lib/api";
-import { supabase } from "@/lib/supabase";
+import { apiRequest, getFreshAccessToken } from "@/lib/api";
 import { userFacingError } from "@/lib/user-copy";
 
 import { useCompany } from "./company-context";
@@ -43,11 +42,6 @@ type WorkspaceSessionValue = {
 
 const WorkspaceSessionContext = createContext<WorkspaceSessionValue | null>(null);
 
-async function accessToken() {
-  const { data } = await supabase?.auth.getSession() ?? { data: { session: null } };
-  return data.session?.access_token ?? null;
-}
-
 export function WorkspaceSessionProvider({ email, signOut, children }: { email: string; signOut: () => Promise<void>; children: ReactNode }) {
   const { company, companyKey, isAdministrator } = useCompany();
   const pathname = usePathname();
@@ -58,10 +52,11 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadSequence = useRef(0);
+  const lastCompanyId = useRef(company.id);
 
   const load = useCallback(async (useCache: boolean) => {
     const sequence = ++loadSequence.current;
-    const token = await accessToken();
+    const token = await getFreshAccessToken();
     if (!token) return;
 
     setLoading(true);
@@ -78,18 +73,18 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
         if (pathname === "/turnover-discount") {
           const [proposalData, launchData, reference] = await Promise.all([
             apiRequest<{ proposals: Proposal[] }>(token, `${base}/evaluations/proposals?schemeType=tod&activeOnly=true`),
-            apiRequest<{ launchControl: LaunchControl }>(token, `${base}/launch-control`),
+            apiRequest<{ launchControl: LaunchControl }>(token, `${base}/launch-control`).catch(() => ({ launchControl: null })),
             apiRequest<ReferenceData>(token, `${base}/rulebook/reference-data`).catch(() => null),
           ]);
           return { ...emptyData, proposals: proposalData.proposals, launchControl: launchData.launchControl, reference };
         }
         if (pathname === "/credit-notes") {
           const [proposalData, creditNoteData, messageData, contactData, launchData, reference, cdCreditNoteData, postedData] = await Promise.all([
-            apiRequest<{ proposals: Proposal[] }>(token, `${base}/evaluations/proposals?schemeType=tod&status=eligible&activeOnly=true&limit=500`),
+            apiRequest<{ proposals: Proposal[] }>(token, `${base}/evaluations/proposals?schemeType=tod&status=eligible&activeOnly=true&limit=500`).catch(() => ({ proposals: [] as Proposal[] })),
             apiRequest<{ creditNotePostings: CreditNotePosting[] }>(token, `${base}/credit-notes`),
-            apiRequest<{ messages: NotificationMessage[] }>(token, `${base}/notifications?for=credit_notes`),
+            apiRequest<{ messages: NotificationMessage[] }>(token, `${base}/notifications?for=credit_notes`).catch(() => ({ messages: [] as NotificationMessage[] })),
             apiRequest<{ contacts: Contact[] }>(token, `${base}/contacts`).catch(() => ({ contacts: [] })),
-            apiRequest<{ launchControl: LaunchControl }>(token, `${base}/launch-control`),
+            apiRequest<{ launchControl: LaunchControl }>(token, `${base}/launch-control`).catch(() => ({ launchControl: null })),
             apiRequest<ReferenceData>(token, `${base}/rulebook/reference-data`).catch(() => null),
             apiRequest<{ creditNotes: CashDiscountCreditNote[] }>(token, `${base}/cash-discount/credit-notes`).catch(() => ({ creditNotes: [] })),
             // Notes already created need their period and tonnes, whichever rule version made them.
@@ -101,7 +96,7 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
         if (pathname === "/debit-notes") {
           const [response, messageData, contactData] = await Promise.all([
             apiRequest<{ history: CashDiscountDebitNoteHistory[] }>(token, `${base}/cash-discount/recoveries`, { cache: "no-store" }),
-            apiRequest<{ messages: NotificationMessage[] }>(token, `${base}/notifications?for=debit_notes`),
+            apiRequest<{ messages: NotificationMessage[] }>(token, `${base}/notifications?for=debit_notes`).catch(() => ({ messages: [] as NotificationMessage[] })),
             apiRequest<{ contacts: Contact[] }>(token, `${base}/contacts`).catch(() => ({ contacts: [] })),
           ]);
           return { ...emptyData, debitNotes: response.history ?? [], messages: messageData.messages, contacts: contactData.contacts };
@@ -109,7 +104,7 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
         if (pathname === "/messages") {
           const [messageData, messageHealth, templates] = await Promise.all([
             apiRequest<{ messages: NotificationMessage[] }>(token, `${base}/notifications`),
-            apiRequest<NotificationHealth>(token, `${base}/notifications/health`),
+            apiRequest<NotificationHealth>(token, `${base}/notifications/health`).catch(() => null),
             isAdministrator ? apiRequest<{ templates: MessageTemplate[] }>(token, `${base}/message-templates`).catch(() => ({ templates: [] })) : Promise.resolve({ templates: [] }),
           ]);
           return { ...emptyData, messages: messageData.messages, messageHealth, templates: templates.templates };
@@ -131,9 +126,12 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
   const refresh = useCallback(() => load(false), [load]);
 
   useEffect(() => {
-    setData(emptyData);
+    if (lastCompanyId.current !== company.id) {
+      lastCompanyId.current = company.id;
+      setData(emptyData);
+    }
     void load(true);
-  }, [companyKey, load]);
+  }, [company.id, companyKey, load]);
 
   const value = useMemo(() => ({ email, signOut, health, data, loading, error, refresh, reloadTally, setError }), [data, email, error, health, loading, refresh, reloadTally, signOut]);
   return <WorkspaceSessionContext.Provider value={value}>{children}</WorkspaceSessionContext.Provider>;

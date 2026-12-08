@@ -5,10 +5,9 @@ import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsUpDown, CircleAlert, Eye, List, RefreshCw, Search, Send, Square, Users } from "lucide-react";
 
-import { apiRequest, jsonBody } from "@/lib/api";
+import { apiRequest, getFreshAccessToken, jsonBody } from "@/lib/api";
 import { staffStatusLabel } from "@/lib/staff-status";
 import { userFacingDetail, userFacingError, userLabel } from "@/lib/user-copy";
-import { supabase } from "@/lib/supabase";
 import { describeCalculationFailure, finishCalculationEvent, startCalculationEvent, type CalculationStep } from "@/lib/calculation-events";
 import { combineTodBootstraps, readLocalConnectorVersion, runLocalCashDiscount, runLocalTurnoverDiscount, type LocalCdBootstrap, type LocalCdInvoiceCheck, type LocalCdRow, type LocalTodBootstrap } from "@/lib/local-tally";
 import { useServerCheck } from "@/lib/use-server-check";
@@ -79,8 +78,7 @@ function CashDiscountRecoverySkeleton() {
 }
 
 export async function accessToken() {
-  const { data } = await supabase?.auth.getSession() ?? { data: { session: null } };
-  return data.session?.access_token ?? null;
+  return getFreshAccessToken();
 }
 
 export function WorkspaceEntry({ page, email, signOut }: { page: CollectionsPage; email: string; signOut: () => Promise<void> }) {
@@ -705,8 +703,8 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
         if (!token) throw new Error("signed out");
         const loaded: Proposal[] = [];
         let cursor: string | null = null;
-        for (let page = 0; page < 10; page += 1) {
-          const params = new URLSearchParams({ schemeType: "tod", periodStart, periodEnd, schemeVersionId: activeTodRuleId, limit: "500" });
+        for (let page = 0; page < 5; page += 1) {
+          const params = new URLSearchParams({ schemeType: "tod", periodStart, periodEnd, schemeVersionId: activeTodRuleId, limit: "2000" });
           if (cursor) params.set("cursor", cursor);
           const response: { proposals: Proposal[]; nextCursor: string | null; hasMore: boolean } = await apiRequest(token, `/api/companies/${company.id}/evaluations/proposals?${params}`, { cache: "no-store" });
           loaded.push(...response.proposals.filter((proposal) => proposal.status !== "not_in_scheme"));
@@ -755,11 +753,11 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
           try {
             const token = await accessToken();
             if (!token) return;
-            // Load every saved result of this period and rule version (pages of 200 keep request URLs short).
+            // Load every saved result of this period and rule version (limit=2000 fetches an entire period in 1 request).
             const loaded: Proposal[] = [];
             let cursor: string | null = null;
-            for (let page = 0; page < 20; page += 1) {
-              const params = new URLSearchParams({ schemeType: "tod", periodStart, periodEnd, limit: "200" });
+            for (let page = 0; page < 5; page += 1) {
+              const params = new URLSearchParams({ schemeType: "tod", periodStart, periodEnd, limit: "2000" });
               if (run.scheme_version_id) params.set("schemeVersionId", run.scheme_version_id);
               if (cursor) params.set("cursor", cursor);
               const response: { proposals: Proposal[]; nextCursor: string | null; hasMore: boolean } = await apiRequest(token, `/api/companies/${company.id}/evaluations/proposals?${params}`, { cache: "no-store" });
@@ -769,6 +767,9 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
             }
             if (!loaded.length) { openSnapshot(run); return; }
             const isCurrentRule = !localTodBootstrap || !run.scheme_version_id || run.scheme_version_id === localTodBootstrap.activeSchemeVersionId;
+            if (isCurrentRule && activeTodRuleId) {
+              loadedPeriods.current.add(`${company.id}:${periodStart}:${periodEnd}:${activeTodRuleId}:${latestRunId ?? ""}`);
+            }
             setSelectedTodPeriodKey(`${periodStart}:${periodEnd}`);
             setStatusFilter("all");
             setQuery("");
@@ -846,6 +847,9 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
     if (scheme !== "tod") return;
     setLocalTodBootstrap(null);
     setLocalTodRows([]);
+    setPeriodRows([]);
+    setSelectedHistoryRun(null);
+    setHistoryTodRows(null);
     void preloadLocalTodBootstrap().catch(() => {});
   }, [company.id, preloadLocalTodBootstrap, scheme]);
 

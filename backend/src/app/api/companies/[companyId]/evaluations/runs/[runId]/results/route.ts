@@ -24,9 +24,13 @@ export async function GET(request: Request, context: RouteContext) {
     // request URL exceed the header limit, so look names up in chunks.
     const names = new Map<string, string>();
     const groups = new Map<string, string | null>();
-    for (let index = 0; index < customerIds.length; index += 100) {
-      const { data: customers, error: customerError } = await supabase.from("customers")
-        .select("id, ledger_name, current_customer_group_id").eq("company_id", company.id).in("id", customerIds.slice(index, index + 100));
+    const chunks: string[][] = [];
+    for (let index = 0; index < customerIds.length; index += 100) chunks.push(customerIds.slice(index, index + 100));
+    const customerResults = await Promise.all(
+      chunks.map((chunk) => supabase.from("customers")
+        .select("id, ledger_name, current_customer_group_id").eq("company_id", company.id).in("id", chunk)),
+    );
+    for (const { data: customers, error: customerError } of customerResults) {
       if (customerError) throw customerError;
       for (const customer of customers ?? []) { names.set(customer.id, customer.ledger_name); groups.set(customer.id, customer.current_customer_group_id); }
     }

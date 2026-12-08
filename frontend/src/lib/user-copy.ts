@@ -31,6 +31,8 @@ const labels: Record<string, string> = {
   recommended_action_keep_tracking: "Keep tracking payment",
   recommended_action_finance_review: "Administrator review is required",
   recommended_action_none: "No accounting voucher is required",
+  existing_tally_tod_credit_note: "Turnover Discount Credit Note already exists in Tally",
+  existing_tally_tod_credit_note_mismatch: "Manual Turnover Discount Credit Note in Tally differs from calculated amount",
 };
 
 const technicalLanguage = /\b(api|bridge|command|connector|credential|database|endpoint|exception|failed to fetch|heartbeat|http|idempotency|jwt|lan|metadata|outbox|payload|postgres|provider|raw|rls|runtime|server|sha-?256|sql|supabase|sync|uuid|voucher|worker|xml)\b/i;

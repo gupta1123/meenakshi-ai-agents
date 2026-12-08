@@ -45,6 +45,33 @@ export async function loadYearSuccessor(company: { organization_id?: string | nu
   return row?.tally_books_from ? { name: row.tally_company_name, guid: row.tally_company_guid, booksFrom: row.tally_books_from } : null;
 }
 
+/** Tail of the preceding financial year's company, for advances created in March and drawn by April invoices. */
+export function priorContinuationWindow(predecessor: { name: string; guid: string; booksFrom: string }, currentBooksFrom: string, checkDateFrom: string): YearContinuation | null {
+  if (!currentBooksFrom || !checkDateFrom) return null;
+  const priorEnd = booksYearEnd(predecessor.booksFrom);
+  const boundaryHorizon = addDays(currentBooksFrom, CONTINUATION_HORIZON_DAYS - 1);
+  if (checkDateFrom > boundaryHorizon) return null;
+  const start = addDays(priorEnd, -(CONTINUATION_HORIZON_DAYS - 1));
+  return { company: predecessor, dateFrom: start < predecessor.booksFrom ? predecessor.booksFrom : start, dateTo: priorEnd };
+}
+
+export async function loadYearPredecessor(company: { organization_id?: string | null; tally_company_guid: string | null; tally_books_from?: string | null }, organizationId: string) {
+  if (!company.tally_company_guid || !company.tally_books_from) return null;
+  const { data, error } = await createSupabaseAdminClient()
+    .from("companies")
+    .select("tally_company_name, tally_company_guid, tally_books_from")
+    .eq("organization_id", organizationId)
+    .eq("tally_company_guid", company.tally_company_guid)
+    .eq("is_active", true)
+    .lt("tally_books_from", company.tally_books_from)
+    .order("tally_books_from", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  const row = data as { tally_company_name: string; tally_company_guid: string; tally_books_from: string } | null;
+  return row?.tally_books_from ? { name: row.tally_company_name, guid: row.tally_company_guid, booksFrom: row.tally_books_from } : null;
+}
+
 /** Last day of the financial year that starts on booksFrom (31 March for an April start). */
 export function booksYearEnd(booksFrom: string) {
   const value = new Date(`${booksFrom}T00:00:00Z`);

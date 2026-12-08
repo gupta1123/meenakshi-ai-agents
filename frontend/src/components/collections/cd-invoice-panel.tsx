@@ -318,7 +318,13 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
           <summary>Settlement entries <span>{payments.length} entries</span></summary>
           <ul className={styles.payments} aria-label="Payments against this invoice">
             {payments.map((payment, index) => <li key={`${payment.voucherNumber}-${payment.date}-${index}`} data-counted={payment.counted}>
-              <div><strong>{payment.voucherType ?? "Payment"} {payment.voucherNumber ?? ""}</strong><small>{longDate(payment.date)} · day {daysAfter(payment.date)}</small></div>
+              <div>
+                <strong>{payment.voucherType ?? "Payment"} {payment.voucherNumber ?? ""}</strong>
+                <small>{longDate(payment.date)} · day {daysAfter(payment.date)}</small>
+                {payment.receiptBankAmount && payment.receiptCreditOffset && Number(payment.receiptCreditOffset) > 0 && (
+                  <small>Bank receipt {money(Number(payment.receiptBankAmount))} + Credit offset {money(Number(payment.receiptCreditOffset))}</small>
+                )}
+              </div>
               <div><strong>{money(Number(payment.amount))}</strong><span className={styles.verdict} data-counted={payment.counted}>{payment.counted ? "On time" : "Late"}</span></div>
             </li>)}
           </ul>

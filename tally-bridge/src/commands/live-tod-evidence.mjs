@@ -4,9 +4,10 @@ import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
 
 import { syncVouchers } from "./sync-vouchers.mjs";
-import { readContinuationAllocations } from "./continuation.mjs";
+import { readContinuationAllocations, readPriorContinuationAdvances } from "./continuation.mjs";
 import { sourceSalesLedgerName } from "./voucher-ledgers.mjs";
-import { allocationCustomer, creditNoteEvidence, customerForVoucher, matchCreditNotes } from "./credit-note-matching.mjs";
+import { allocationCustomer, creditNoteEvidence, customerForVoucher, isTodCreditNote, matchCreditNotes, parseTodPeriod } from "./credit-note-matching.mjs";
+import { workingDayDeadline } from "../local-cd-settlement-evaluator.mjs";
 
 const MAX_CHUNKS = 60;
 const MAX_MATCHING_VOUCHERS = 50_000;
@@ -24,8 +25,8 @@ function canonicalJson(value) {
   if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, nested]) => `${JSON.stringify(key)}:${canonicalJson(nested)}`).join(",")}}`;
   return JSON.stringify(value);
 }
-function emptyAggregate(customerId, customerLedgerName) {
-  return { customerId, customerLedgerName, matchingVouchers: 0, excludedInvoices: 0, eligibleTaxableValue: new Decimal(0), eligibleTonnes: new Decimal(0), missingUnits: new Set(), contributions: [], productContributions: new Map() };
+function emptyAggregate(customerId, customerLedgerName, tallyLedgerGuid = null) {
+  return { customerId, tallyLedgerGuid, customerLedgerName, matchingVouchers: 0, excludedInvoices: 0, eligibleTaxableValue: new Decimal(0), eligibleTonnes: new Decimal(0), missingUnits: new Set(), contributions: [], productContributions: new Map(), existingTodCreditNotes: [] };
 }
 function addDays(date, days) { const value = new Date(`${date}T00:00:00.000Z`); value.setUTCDate(value.getUTCDate() + days); return value.toISOString().slice(0, 10); }
 function isoWeekday(date) { const day = new Date(`${date}T00:00:00.000Z`).getUTCDay(); return day === 0 ? 7 : day; }
@@ -67,12 +68,24 @@ function applyContribution({ aggregate, voucher, voucherTaxableValue, voucherTon
   aggregate.contributions.push({ tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber || null, voucherDate: voucher.voucherDate, voucherKind: voucher.voucherKind, tallyAlterId: voucher.alterId || null, linkedSalesVoucherGuid: voucher.linkedSalesVoucherGuid || null, sourceSalesLedgerName: sourceSalesLedgerName(voucher), taxableValueContribution: voucherTaxableValue.toFixed(), tonneContribution: voucherTonnes.toFixed() });
 }
 
+function cdRateForCustomer(cdPaymentContext, aggregate) {
+  if (!cdPaymentContext || typeof cdPaymentContext !== "object") return null;
+  const rates = cdPaymentContext.customerRates;
+  if (!rates || typeof rates !== "object") return null;
+  return rates[aggregate.customerId]
+    ?? (aggregate.tallyLedgerGuid ? rates[aggregate.tallyLedgerGuid] : null)
+    ?? rates[normalized(aggregate.customerLedgerName)]
+    ?? null;
+}
+
 /**
  * Checks each period Sales invoice against its receipts; only invoices paid in full (GST-inclusive, ₹1 tolerance) by the due date count.
  * Credit Notes reduce what must be paid: our Cash Discount notes (by narration), and any other Credit Note
  * set against the bill in Tally (for example a manual discount note), for the amount set against it.
+ * When cdPaymentContext is present and the customer paid (gross - expected CD) within their CD window,
+ * that earned Cash Discount also counts toward TOD settlement even before Finance posts the CD Credit Note.
  */
-function checkPayments(pendingSales, allocations, paymentCheck, notes, customers) {
+function checkPayments(pendingSales, allocations, paymentCheck, notes, customers, cdPaymentContext = null) {
   const invoices = pendingSales.map(({ voucher, aggregate }) => ({ tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber, voucherDate: voucher.voucherDate, customerId: aggregate.customerId, advanceDraws: advanceDraws(voucher, aggregate.customerId, customers), billReferences: (voucher.billAllocations ?? []).filter((allocation) => allocation.allocationType === "new_ref" && allocationCustomer(allocation, voucher, customers)?.customerId === aggregate.customerId).map((allocation) => allocation.billReference) }));
   const notesByInvoice = matchCreditNotes(invoices, notes, customers);
   const paymentsByInvoice = matchPayments(invoices, allocations);
@@ -99,7 +112,22 @@ function checkPayments(pendingSales, allocations, paymentCheck, notes, customers
       if (payment.receiptDate <= dueDate) paidByDueDate = paidByDueDate.plus(amount);
     }
     // An earned CD may be booked later; other adjustments settle on their own date.
-    const settlementTarget = new Decimal(voucher.grossAmount || 0).abs().minus(cashDiscountCredit);
+    let settlementTarget = new Decimal(voucher.grossAmount || 0).abs().minus(cashDiscountCredit);
+    let expectedCashDiscountApplied = new Decimal(0);
+    if (cashDiscountCredit.eq(0) && entry.voucherTonnes.gt(0)) {
+      const cdRate = cdRateForCustomer(cdPaymentContext, entry.aggregate);
+      if (cdRate && Number(cdRate.amountPerTonne) > 0 && Number.isInteger(Number(cdRate.allowedWorkingDays)) && Number(cdRate.allowedWorkingDays) > 0) {
+        const expectedCd = entry.voucherTonnes.mul(new Decimal(String(cdRate.amountPerTonne))).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const cdDeadline = workingDayDeadline(cdPaymentContext.calendar ?? null, voucher.voucherDate, Number(cdRate.allowedWorkingDays));
+        const paidByCdDeadline = payments
+          .filter((payment) => payment.receiptDate <= cdDeadline)
+          .reduce((total, payment) => total.plus(new Decimal(payment.allocatedAmount || 0).abs()), new Decimal(0));
+        if (expectedCd.gt(0) && paidByCdDeadline.gt(0) && paidByCdDeadline.plus(expectedCd).gte(settlementTarget.minus(PAYMENT_TOLERANCE))) {
+          expectedCashDiscountApplied = expectedCd;
+          settlementTarget = Decimal.max(settlementTarget.minus(expectedCd), 0);
+        }
+      }
+    }
     let settled = new Decimal(0);
     const events = [...payments.map((payment) => ({ date: payment.receiptDate, amount: payment.allocatedAmount })), ...otherNotes.map((note) => ({ date: note.voucherDate, amount: note.amount }))].sort((a, b) => a.date.localeCompare(b.date));
     for (const event of events) {
@@ -126,6 +154,7 @@ function checkPayments(pendingSales, allocations, paymentCheck, notes, customers
       paidTotal: paidTotal.toFixed(),
       payments: payments.map((payment) => ({ receiptNumber: payment.receiptNumber, receiptDate: payment.receiptDate, amount: new Decimal(payment.allocatedAmount || 0).abs().toFixed() })),
       ...(creditNotes.length ? { creditNotes: creditNotes.map((note) => ({ creditNoteNumber: note.voucherNumber, creditNoteDate: note.voucherDate, amount: note.amount })) } : {}),
+      ...(expectedCashDiscountApplied.gt(0) ? { expectedCashDiscountApplied: expectedCashDiscountApplied.toFixed(2) } : {}),
       tonnes: entry.voucherTonnes.toFixed(),
       taxableValue: entry.voucherTaxableValue.toFixed(),
       counted,
@@ -143,7 +172,7 @@ export async function fetchLiveTodEvidence(command, context) {
   const eligibleNames = new Set((scope.eligibleStockItemNames ?? []).map(normalized).filter(Boolean));
   const conversions = new Map((scope.unitConversions ?? []).map((item) => [normalized(item?.uomCode), new Decimal(String(item?.tonnesPerUnit ?? "0"))]));
   const requestedCustomers = Array.isArray(scope.customers) ? scope.customers : [{ customerId: scope.customerId, tallyLedgerGuid: scope.customerLedgerGuid, ledgerName: scope.customerLedgerName }];
-  const aggregates = new Map(requestedCustomers.filter((item) => item?.customerId && item?.ledgerName).map((item) => [normalized(item.ledgerName), emptyAggregate(item.customerId, item.ledgerName)]));
+  const aggregates = new Map(requestedCustomers.filter((item) => item?.customerId && item?.ledgerName).map((item) => [normalized(item.ledgerName), emptyAggregate(item.customerId, item.ledgerName, item.tallyLedgerGuid ?? null)]));
   if (!scope.dateFrom || !scope.dateTo || !aggregates.size) throw new Error("Live Turnover Discount evidence requires eligible customers and a bounded date range.");
   if (!eligibleGuids.size && !eligibleNames.size) throw new Error("The active Turnover Discount rule has no eligible Tally products.");
   // Without paymentCheck (older backends) every period Sales invoice counts, as before.
@@ -210,12 +239,43 @@ export async function fetchLiveTodEvidence(command, context) {
   // Receipts posted in the next financial year's company for this year's invoices (see continuation.mjs).
   const continued = paymentCheck
     ? await readContinuationAllocations({
-      command, scope, context, customers: requestedCustomers, includeJournals: true,
+      command, scope, context, customers: requestedCustomers, includeJournals: true, includeCreditNotes: true,
       makeScope: ({ cursor: at, dateFrom, dateTo }) => ({ ...scope, dateFrom, customerLedgerName: null, customers: scope.diagnosticTargeted ? requestedCustomers : null, dateTo, cursor: at }),
     })
-    : { allocations: [], status: "none" };
+    : { allocations: [], creditNotes: [], status: "none" };
   allocations.push(...continued.allocations);
-  const paymentChecks = paymentCheck ? checkPayments(pendingSales, allocations, paymentCheck, creditNotes, requestedCustomers) : null;
+  creditNotes.push(...(continued.creditNotes ?? []));
+  if (paymentCheck) {
+    const pendingInvoices = pendingSales.map(({ voucher, aggregate }) => ({
+      tallyGuid: voucher.guid, customerId: aggregate.customerId,
+      advanceDraws: advanceDraws(voucher, aggregate.customerId, requestedCustomers),
+    }));
+    const priorAdvances = await readPriorContinuationAdvances({
+      command, scope, context, customers: requestedCustomers, includeJournals: true,
+      invoices: pendingInvoices, currentAllocations: allocations,
+      makeScope: ({ cursor: at, dateFrom, dateTo }) => ({ ...scope, dateFrom, customerLedgerName: null, customers: scope.diagnosticTargeted ? requestedCustomers : null, dateTo, cursor: at }),
+    });
+    allocations.push(...priorAdvances.allocations);
+  }
+  // Detect manually posted TOD Credit Notes in Tally that already cover this period.
+  const seenTodNoteGuids = new Set();
+  for (const note of creditNotes) {
+    if (!note?.guid || seenTodNoteGuids.has(note.guid) || !isTodCreditNote(note)) continue;
+    seenTodNoteGuids.add(note.guid);
+    const parsedPeriod = parseTodPeriod(note.narration);
+    if (!parsedPeriod || parsedPeriod.periodStart !== scope.dateFrom || parsedPeriod.periodEnd !== scope.dateTo) continue;
+    const customer = customerForVoucher(note, requestedCustomers);
+    const aggregate = customer ? aggregates.get(normalized(customer.ledgerName)) : null;
+    if (!aggregate) continue;
+    aggregate.existingTodCreditNotes.push({
+      tallyGuid: note.guid,
+      voucherNumber: note.voucherNumber || null,
+      voucherDate: note.voucherDate,
+      amount: new Decimal(note.grossAmount || 0).abs().toFixed(2),
+      narration: note.narration || "",
+    });
+  }
+  const paymentChecks = paymentCheck ? checkPayments(pendingSales, allocations, paymentCheck, creditNotes, requestedCustomers, scope.cdPaymentContext ?? null) : null;
 
   const customerAggregates = [...aggregates.values()].map((aggregate) => {
     aggregate.contributions.sort((left, right) => `${left.voucherDate}:${left.tallyGuid}`.localeCompare(`${right.voucherDate}:${right.tallyGuid}`));
@@ -229,7 +289,11 @@ export async function fetchLiveTodEvidence(command, context) {
       eligibleTaxableValue: product.eligibleTaxableValue.toFixed(),
     })).sort((left, right) => left.productName.localeCompare(right.productName));
     const customerChecks = paymentChecks ? paymentChecks.filter((check) => check.customerId === aggregate.customerId) : null;
-    const extra = customerChecks ? { paymentChecks: customerChecks, excludedInvoices: aggregate.excludedInvoices } : {};
+    const existingTodCreditNotes = aggregate.existingTodCreditNotes.length ? aggregate.existingTodCreditNotes.sort((a, b) => a.voucherDate.localeCompare(b.voucherDate)) : null;
+    const extra = {
+      ...(customerChecks ? { paymentChecks: customerChecks, excludedInvoices: aggregate.excludedInvoices } : {}),
+      ...(existingTodCreditNotes ? { existingTodCreditNotes } : {}),
+    };
     const sourceFingerprint = createHash("sha256").update(canonicalJson({ customerLedgerName: aggregate.customerLedgerName, dateFrom: scope.dateFrom, dateTo: scope.dateTo, contributions: aggregate.contributions, productContributions, missingUnits, ...extra })).digest("hex");
     return { customerId: aggregate.customerId, customerLedgerName: aggregate.customerLedgerName, matchingVouchers: aggregate.matchingVouchers, eligibleTaxableValue: Decimal.max(aggregate.eligibleTaxableValue, 0).toFixed(), eligibleTonnes: Decimal.max(aggregate.eligibleTonnes, 0).toFixed(), missingUnits, contributions: aggregate.contributions, productContributions, ...extra, sourceFingerprint };
   });

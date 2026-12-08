@@ -38,6 +38,7 @@ export type LiveTodAggregate = {
   }>;
   /** Present when the 25-day payment check ran: one row per period Sales invoice. */
   paymentChecks?: TodPaymentCheck[];
+  existingTodCreditNotes?: Array<{ tallyGuid: string; voucherNumber: string | null; voucherDate: string; amount: string; narration: string }>;
   excludedInvoices?: number;
   sourceFingerprint: string;
 };
@@ -137,21 +138,27 @@ export async function evaluateLiveTodAggregate(run: EvaluationRunRecord, aggrega
     : { data: null, error: null };
   if (postingError) throw postingError;
   const reviewOpenDate = rule.reviewCalendar ? firstWorkingDayAfter(rule.reviewCalendar, context.periodEnd) : null;
-  let status: ProposalStatus;
-  if (existingPosting) status = "already_credited";
-  else if (issues.length || coverage.state === "needs_review") status = "needs_review";
-  else if (coverage.state === "not_in_scheme") status = "not_in_scheme";
-  else if (!reviewOpenDate || context.evaluatedOn < reviewOpenDate) status = "tracking";
-  else if (achievedTier) status = "eligible";
-  else { status = "tracking"; reasonCodes.push("tier_not_achieved"); }
-
-  const sourceFingerprint = fingerprintEvidence({ rule: rule.sourceSnapshot, customer: customer.id, connector: aggregate.sourceFingerprint });
   const usesAmountPerTonne = rule.todBenefitBasis === "amount_per_eligible_tonne";
   const calculatedDiscount = !achievedTier
     ? decimal(0)
     : usesAmountPerTonne
       ? eligibleTonnes.mul(decimal(achievedTier.amountPerTonne ?? "0"))
       : percentOf(eligibleTaxableValue, achievedTier.percentage ?? "0");
+  const existingTodNotes = Array.isArray(aggregate.existingTodCreditNotes) ? aggregate.existingTodCreditNotes : [];
+  const existingTodAmount = existingTodNotes.reduce((sum, note) => sum.plus(decimal(note.amount)), decimal(0));
+  const hasExistingTod = existingTodNotes.length > 0;
+  const existingTodMatches = hasExistingTod && calculatedDiscount.gt(0) && existingTodAmount.minus(calculatedDiscount).abs().lte(1);
+  if (existingTodMatches) reasonCodes.push("existing_tally_tod_credit_note");
+  else if (hasExistingTod) reasonCodes.push("existing_tally_tod_credit_note_mismatch");
+  let status: ProposalStatus;
+  if (existingPosting || existingTodMatches) status = "already_credited";
+  else if (hasExistingTod || issues.length || coverage.state === "needs_review") status = "needs_review";
+  else if (coverage.state === "not_in_scheme") status = "not_in_scheme";
+  else if (!reviewOpenDate || context.evaluatedOn < reviewOpenDate) status = "tracking";
+  else if (achievedTier) status = "eligible";
+  else { status = "tracking"; reasonCodes.push("tier_not_achieved"); }
+
+  const sourceFingerprint = fingerprintEvidence({ rule: rule.sourceSnapshot, customer: customer.id, connector: aggregate.sourceFingerprint });
   const result: EvaluationResult = {
     proposal: {
       companyId: rule.companyId, customerId: customer.id, schemeVersionId: rule.id, schemeType: "tod", sourceSalesVoucherId: null,
@@ -181,6 +188,7 @@ export async function evaluateLiveTodAggregate(run: EvaluationRunRecord, aggrega
         contributions: aggregate.contributions,
         productContributions: aggregate.productContributions,
         paymentChecks: aggregate.paymentChecks ?? null,
+        existingTodCreditNotes: existingTodNotes.length ? existingTodNotes : null,
         excludedInvoices: aggregate.excludedInvoices ?? 0,
         rawVouchersStored: false,
       },

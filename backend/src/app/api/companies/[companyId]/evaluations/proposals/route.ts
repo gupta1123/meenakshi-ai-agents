@@ -27,7 +27,9 @@ function paymentSummary(checks: unknown) {
 // A saved evaluation never changes, so its summary is read from the database once.
 const summaryCache = new Map<string, ReturnType<typeof paymentSummary>>();
 
-async function loadPaymentSummaries(companyId: string, evaluationIds: string[]) {
+type AdminClient = ReturnType<typeof createSupabaseAdminClient>;
+
+async function loadPaymentSummaries(supabase: AdminClient, companyId: string, evaluationIds: string[]) {
   const summaries = new Map<string, ReturnType<typeof paymentSummary>>();
   const missing: string[] = [];
   for (const id of evaluationIds) {
@@ -39,7 +41,7 @@ async function loadPaymentSummaries(companyId: string, evaluationIds: string[]) 
   for (let index = 0; index < missing.length; index += 25) chunks.push(missing.slice(index, index + 25));
   for (let index = 0; index < chunks.length; index += 6) {
     await Promise.all(chunks.slice(index, index + 6).map(async (chunk) => {
-      const { data, error } = await createSupabaseAdminClient().from("proposal_evaluations")
+      const { data, error } = await supabase.from("proposal_evaluations")
         .select("id, paymentChecks:formula_snapshot->paymentChecks").eq("company_id", companyId).in("id", chunk);
       if (error) throw error;
       for (const row of data ?? []) {
@@ -55,10 +57,10 @@ async function loadPaymentSummaries(companyId: string, evaluationIds: string[]) 
 
 const postingColumns = "id, proposal_id, status, discount_amount, credit_note_date, verified_voucher_number, verified_at, failure_reason, reconciliation_reason, last_reconciled_at, updated_at";
 
-async function loadPostings(companyId: string, ids: string[]) {
+async function loadPostings(supabase: AdminClient, companyId: string, ids: string[]) {
   const chunks: string[][] = [];
   for (let index = 0; index < ids.length; index += 100) chunks.push(ids.slice(index, index + 100));
-  const results = await Promise.all(chunks.map((chunk) => createSupabaseAdminClient().from("credit_note_postings").select(postingColumns).eq("company_id", companyId).in("proposal_id", chunk)));
+  const results = await Promise.all(chunks.map((chunk) => supabase.from("credit_note_postings").select(postingColumns).eq("company_id", companyId).in("proposal_id", chunk)));
   const failed = results.find((result) => result.error);
   if (failed?.error) return { data: null, error: failed.error };
   return { data: results.flatMap((result) => result.data ?? []) as unknown as Array<{ id: string; proposal_id: string; status: string; discount_amount: unknown; credit_note_date: unknown; verified_voucher_number: unknown; verified_at: unknown; failure_reason: unknown; reconciliation_reason: unknown; last_reconciled_at: unknown; updated_at: unknown }>, error: null };
@@ -76,7 +78,6 @@ export async function GET(request: Request, context: RouteContext) {
     // withPosting=true: only proposals that already have a Credit Note posting.
     const withPosting = url.searchParams.get("withPosting") === "true";
     const requestedLimit = Number(url.searchParams.get("limit") ?? 250);
-    const limit = Number.isFinite(requestedLimit) ? Math.min(500, Math.max(1, Math.floor(requestedLimit))) : 250;
     const cursor = url.searchParams.get("cursor");
     // Optional: one period (and rule version) — used by "View results" in TOD history.
     const periodStart = url.searchParams.get("periodStart");
@@ -86,9 +87,12 @@ export async function GET(request: Request, context: RouteContext) {
     if ((periodStart || periodEnd) && !(isDate(periodStart) && isDate(periodEnd))) return jsonWithCors(request, { error: "periodStart and periodEnd must both be YYYY-MM-DD." }, { status: 400 });
     if (schemeVersionId && !isUuid(schemeVersionId)) return jsonWithCors(request, { error: "Invalid schemeVersionId." }, { status: 400 });
     const byPeriod = Boolean(periodStart && periodEnd);
+    const maxLimit = byPeriod ? 2000 : 500;
+    const limit = Number.isFinite(requestedLimit) ? Math.min(maxLimit, Math.max(1, Math.floor(requestedLimit))) : 250;
+    const supabase = createSupabaseAdminClient();
     // The select string is built from the request (embedded joins), which the generated types can't follow.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let query: any = (createSupabaseAdminClient().from("discount_proposals") as any)
+    let query: any = (supabase.from("discount_proposals") as any)
       .select(`id, customer_id, customers(ledger_name, is_available, current_customer_group_id), ${withPosting ? "credit_note_postings!inner(id), " : ""}${activeOnly && (schemeType === "cd" || schemeType === "tod") ? "scheme_versions!inner(id), " : ""}scheme_version_id, scheme_type, source_sales_voucher_id, period_start, period_end, entitlement_key, status, source_fingerprint, last_live_refresh_at, eligibility_deadline, eligible_product_taxable_value, eligible_tonnes, achieved_tier_id, next_tier_tonnes, additional_tonnes_required, invoice_amount_due, amount_paid_by_deadline, discounted_settlement_target, shortfall_amount, discount_percentage, calculated_discount_amount, posted_discount_amount, reason_codes, latest_evaluated_at, updated_at`)
       .eq("company_id", company.id);
     // A period request pages by id so the id cursor is exact; the default list stays newest-updated first.
@@ -118,11 +122,10 @@ export async function GET(request: Request, context: RouteContext) {
     const evaluationByProposal = new Map<string, LatestEvaluation>();
     const runById = new Map<string, RunInfo>();
     const summaryByEvaluation = new Map<string, ReturnType<typeof paymentSummary>>();
-    const supabase = createSupabaseAdminClient();
     const [{ data: postings, error: postingsError }, latest] = ids.length
       ? await Promise.all([
         // 100 ids at a time: a long list in one request URL is rejected by the database gateway.
-        loadPostings(company.id, ids),
+        loadPostings(supabase, company.id, ids),
         // One database call returns each customer's newest evaluation, its run status and the payment summary.
         supabase.rpc("proposal_latest_evaluations", { p_company_id: company.id, p_proposal_ids: ids, p_with_payment: hasTod }),
       ])
@@ -142,7 +145,7 @@ export async function GET(request: Request, context: RouteContext) {
       if (reviewRunsError) throw reviewRunsError;
       for (const run of reviewRuns ?? []) runById.set(run.id, run);
       const todEvaluationIds = proposals.filter((proposal) => proposal.scheme_type === "tod").map((proposal) => evaluationByProposal.get(proposal.id)?.id).filter((id): id is string => Boolean(id));
-      if (todEvaluationIds.length) for (const [key, value] of await loadPaymentSummaries(company.id, todEvaluationIds)) summaryByEvaluation.set(key, value);
+      if (todEvaluationIds.length) for (const [key, value] of await loadPaymentSummaries(supabase, company.id, todEvaluationIds)) summaryByEvaluation.set(key, value);
     } else {
       for (const row of rpcRows ?? []) {
         evaluationByProposal.set(row.proposal_id, { id: row.evaluation_id, evaluation_run_id: row.evaluation_run_id, evaluation_number: row.evaluation_number, source_fingerprint: row.source_fingerprint, evaluated_at: row.evaluated_at });

@@ -4,8 +4,7 @@ import Link from "next/link";
 import { Activity, ArrowUpRight, Database, FileClock, RefreshCw, Router, Wifi, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { apiRequest } from "@/lib/api";
-import { supabase } from "@/lib/supabase";
+import { apiRequest, getFreshAccessToken } from "@/lib/api";
 import { userFacingDetail, userFacingError, userLabel } from "@/lib/user-copy";
 
 import { useCompany } from "./company-context";
@@ -17,8 +16,7 @@ type ActivityItem = { id: string; kind: "sync" | "command"; label: string; statu
 type ActivityResponse = { activity: ActivityItem[] };
 
 async function tokenForMonitor() {
-  const { data } = await supabase?.auth.getSession() ?? { data: { session: null } };
-  return data.session?.access_token ?? null;
+  return getFreshAccessToken();
 }
 
 function syncLabel(sync: TallyHealth["sync"] extends infer Value ? Value extends { masters: infer Master } ? Master : never : never) {

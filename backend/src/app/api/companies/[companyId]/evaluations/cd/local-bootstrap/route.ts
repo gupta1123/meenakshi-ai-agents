@@ -5,7 +5,7 @@ import { requireRequestUser } from "@/lib/api/request-auth";
 import { loadLiveCdLocalBootstrap, type EvaluationRunRecord } from "@/lib/evaluation/evidence";
 import { isUuid } from "@/lib/security";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { continuationWindow, loadYearSuccessor } from "@/lib/year-continuation";
+import { continuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
 
 type RouteContext = { params: Promise<{ companyId: string }> };
 export function OPTIONS(request: Request) { return optionsWithCors(request); }
@@ -27,11 +27,21 @@ export async function GET(request: Request, context: RouteContext) {
     if (!isUuid(companyId)) return jsonWithCors(request, { error: "Invalid company id." }, { status: 400 });
     const { company, organization } = await requireMeenakshiCompanyAccess(request, companyId, ["administrator", "finance_approver"]);
     await requireCurrentCheckPage(request, company.id);
-    // Receipts for this year's invoices may sit in the next year's Tally company; tell the connector where.
-    const successor = await loadYearSuccessor(company, organization.id);
+    // Receipts for this year's invoices may sit in the next year's Tally company; prior-year advances may sit in the previous year's company.
+    const [successor, predecessor] = await Promise.all([
+      loadYearSuccessor(company, organization.id),
+      loadYearPredecessor(company, organization.id),
+    ]);
     const withContinuation = (scope: Record<string, unknown>) => {
-      const window = successor ? continuationWindow(successor, String(scope.dateTo ?? "")) : null;
-      return window ? { ...scope, continuation: window } : scope;
+      const nextWindow = successor ? continuationWindow(successor, String(scope.dateTo ?? "")) : null;
+      const priorWindow = predecessor && company.tally_books_from
+        ? priorContinuationWindow(predecessor, company.tally_books_from, String(scope.dateFrom ?? ""))
+        : null;
+      return {
+        ...scope,
+        ...(nextWindow ? { continuation: nextWindow } : {}),
+        ...(priorWindow ? { priorContinuation: priorWindow } : {}),
+      };
     };
     const url = new URL(request.url);
     const today = new Date().toISOString().slice(0, 10);

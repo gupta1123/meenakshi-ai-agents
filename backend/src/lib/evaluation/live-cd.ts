@@ -442,6 +442,36 @@ export async function completeCdSettlementRun(run: EvaluationRunRecord, batch: L
   });
   if (snapshotError) throw snapshotError;
 
+  // Populate normalized cd_settlement_rows for fast indexed single-invoice & paged reads.
+  // Gracefully skipped if the migration has not yet been applied to the target DB.
+  const normalizedRows = allRows.map((row) => ({
+    company_id: run.company_id,
+    run_id: run.id,
+    invoice_guid: String(row.invoiceGuid ?? ""),
+    invoice_number: typeof row.invoiceNumber === "string" ? row.invoiceNumber : null,
+    invoice_date: typeof row.invoiceDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(row.invoiceDate.slice(0, 10)) ? row.invoiceDate.slice(0, 10) : null,
+    customer_id: typeof row.customerId === "string" ? row.customerId : null,
+    customer_name: String(row.customerName ?? ""),
+    customer_group: typeof row.customerGroup === "string" ? row.customerGroup : null,
+    segment_label: typeof row.segmentLabel === "string" ? row.segmentLabel : null,
+    category: String(row.category ?? "not_eligible"),
+    status: String(row.status ?? "not_eligible"),
+    credit_amount: Number(row.creditAmount ?? 0) || 0,
+    invoice_amount: Number(row.invoiceAmount ?? 0) || 0,
+    eligible_tonnes: Number(row.eligibleTonnes ?? 0) || 0,
+    row_data: row,
+  })).filter((row) => row.invoice_guid);
+  for (let index = 0; index < normalizedRows.length; index += 500) {
+    const { error: rowSyncError } = await supabase.from("cd_settlement_rows")
+      .upsert(normalizedRows.slice(index, index + 500), { onConflict: "company_id,run_id,invoice_guid" });
+    if (rowSyncError) {
+      const code = (rowSyncError as { code?: string }).code;
+      if (code === "42P01" || code === "PGRST205") break;
+      console.warn("Could not populate cd_settlement_rows:", rowSyncError);
+      break;
+    }
+  }
+
   // Credit Notes are never created automatically: staff create each one
   // from the Cash Discount page (cash-discount/settlements/[id]/credit-note).
   const autoQueued = 0;

@@ -1,0 +1,249 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { fetchLiveCdEvidence } from "../src/commands/live-cd-evidence.mjs";
+import { evaluateCashDiscountSettlements } from "../src/local-cd-settlement-evaluator.mjs";
+import { fetchLiveTodEvidence } from "../src/commands/live-tod-evidence.mjs";
+import { evaluateLocalTurnoverDiscount } from "../src/local-tod-evaluator.mjs";
+import { isTodCreditNote, parseTodPeriod } from "../src/commands/credit-note-matching.mjs";
+
+const customer = { customerId: "cust-1", tallyLedgerGuid: "cust-1", ledgerName: "Test Customer" };
+const rule = {
+  id: "cd-rule-1",
+  calendar: { activeHolidayDates: [], nonWorkingIsoWeekdays: [7] },
+  segments: [{ label: "3 days", allowedWorkingDays: 3, amountPerTonne: "500" }],
+  customerSegments: { "cust-1": 0 },
+};
+const xml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+function ledger(name, amount, bills = [], guid = name === customer.ledgerName ? customer.customerId : "") {
+  return `<ALLLEDGERENTRIES.LIST><LEDGERNAME>${xml(name)}</LEDGERNAME><LEDGERGUID>${guid}</LEDGERGUID><AMOUNT>${amount}</AMOUNT>${bills.map(([ref, val, type = "Agst Ref"]) => `<BILLALLOCATIONS.LIST><NAME>${xml(ref)}</NAME><BILLTYPE>${type}</BILLTYPE><AMOUNT>${val}</AMOUNT></BILLALLOCATIONS.LIST>`).join("")}</ALLLEDGERENTRIES.LIST>`;
+}
+function voucher({ guid, type, number, amount, date, party = customer.ledgerName, narration = "", entries = "", inventory = "" }) {
+  return `<VOUCHER><GUID>${guid}</GUID><DATE>${date}</DATE><VOUCHERTYPENAME>${type}</VOUCHERTYPENAME><VOUCHERNUMBER>${xml(number)}</VOUCHERNUMBER><VOUCHERAMOUNT>${amount}</VOUCHERAMOUNT><PARTYLEDGERNAME>${xml(party)}</PARTYLEDGERNAME><NARRATION>${xml(narration)}</NARRATION><ISCANCELLED>No</ISCANCELLED>${entries}${inventory}</VOUCHER>`;
+}
+const invLine = (mt) => `<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>TMT</STOCKITEMNAME><STOCKITEMGUID>steel</STOCKITEMGUID><BILLEDQTY>${mt} MT</BILLEDQTY><AMOUNT>100000</AMOUNT></ALLINVENTORYENTRIES.LIST>`;
+
+async function runWithMockTally(vouchersByUrl, fn) {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    const body = String(request.body);
+    const list = vouchersByUrl[String(url)] ?? [];
+    const from = /<SVFROMDATE TYPE="Date">(\d{8})/.exec(body)?.[1];
+    const to = /<SVTODATE TYPE="Date">(\d{8})/.exec(body)?.[1];
+    const selected = list.filter((value) => {
+      const date = /<DATE>(\d{8})/.exec(value)?.[1];
+      return !from || (date >= from && date <= to);
+    });
+    return new Response(`<ENVELOPE>${body.includes("<TYPE>Ledger</TYPE>") ? "" : selected.join("")}</ENVELOPE>`);
+  };
+  try { return await fn(); } finally { globalThis.fetch = originalFetch; }
+}
+
+const baseScope = {
+  purpose: "live_cd_evaluation",
+  dateFrom: "2026-04-01",
+  dateTo: "2026-12-08",
+  cdDiscountBasis: "amount_per_tonne",
+  customers: [customer],
+  eligibleStockItemGuids: ["steel"],
+  unitConversions: [{ uomCode: "MT", tonnesPerUnit: "1" }],
+};
+const baseContext = { config: { tallyUrl: "https://current-tally.invalid" }, activeCompany: { name: "FY 26-27" } };
+
+test("1A: New Ref CN with B.No. serial and 'Discount allowed' marks single invoice credited (BKP 8279 & Dhanalakshmi 0668)", async () => {
+  const v = [
+    voucher({ guid: "s1", type: "Sales", number: "MUI/26-27/0668", amount: "344226", date: "20260420",
+      entries: ledger(customer.ledgerName, "-344226", [["MUI/26-27/0668", "-344226", "New Ref"]]), inventory: invLine("5.01") }),
+    voucher({ guid: "r1", type: "Receipt", number: "517", amount: "341721", date: "20260421",
+      entries: ledger(customer.ledgerName, "341721", [["MUI/26-27/0668", "341721"]]) }),
+    voucher({ guid: "cn20", type: "Credit Note", number: "20", amount: "2505", date: "20260506",
+      narration: "Being discount allowed vide B.No.668 (5.010 x 500/-)",
+      entries: ledger(customer.ledgerName, "2505", [["20", "2505", "New Ref"]]) + ledger("Discount Allowed", "-2505") }),
+  ];
+  const res = await runWithMockTally({ "https://current-tally.invalid": v }, async () => {
+    const ev = await fetchLiveCdEvidence({ payload: { voucherScope: { ...baseScope, dateFrom: "2026-04-20", dateTo: "2026-05-10" } } }, baseContext);
+    return evaluateCashDiscountSettlements(rule, "2026-05-15", ev.invoices, ev.customerCredits);
+  });
+  assert.equal(res.results[0].status, "credited");
+  assert.equal(res.results[0].alreadyCredited, "2505.00");
+  assert.equal(res.candidates.length, 0);
+});
+
+test("1A: Multi-bill New Ref CN ('Discount allowed' + B.No.5185, 5604) blocks double credit (CM Ceramic 5185)", async () => {
+  const v = [
+    voucher({ guid: "s5185", type: "Sales", number: "MUI/26-27/5185", amount: "920255", date: "20260825",
+      entries: ledger(customer.ledgerName, "-920255", [["MUI/26-27/5185", "-920255", "New Ref"]]), inventory: invLine("14.97") }),
+    voucher({ guid: "r610", type: "Receipt", number: "610", amount: "912770", date: "20260827",
+      entries: ledger(customer.ledgerName, "912770", [["MUI/26-27/5185", "912770"]]) }),
+    voucher({ guid: "s5604", type: "Sales", number: "MUI/26-27/5604", amount: "492831", date: "20260904",
+      entries: ledger(customer.ledgerName, "-492831", [["MUI/26-27/5604", "-492831", "New Ref"]]), inventory: invLine("7.65") }),
+    voucher({ guid: "cn173", type: "Credit Note", number: "173", amount: "11310", date: "20260930",
+      narration: "Being amount credited twds Discount allowed vide B.No.5185, 5604 (14.970 x 500/-)",
+      entries: ledger(customer.ledgerName, "11310", [["173", "11310", "New Ref"]]) + ledger("Discount Allowed", "-11310") }),
+  ];
+  const res = await runWithMockTally({ "https://current-tally.invalid": v }, async () => {
+    const ev = await fetchLiveCdEvidence({ payload: { voucherScope: { ...baseScope, dateFrom: "2026-08-25", dateTo: "2026-10-05" } } }, baseContext);
+    return evaluateCashDiscountSettlements(rule, "2026-10-10", ev.invoices, ev.customerCredits);
+  });
+  const row5185 = res.results.find((r) => r.invoiceNumber === "MUI/26-27/5185");
+  assert.equal(row5185.status, "credit_note_review");
+  assert.equal(row5185.creditNoteReferences[0].voucherNumber, "173");
+  assert.equal(res.candidates.length, 0);
+});
+
+test("1A: Leading-zero serial B.No.010 in multi-bill CN 4 holds MUI/25-26/0010 from double credit (Amr 0010)", async () => {
+  const v = [
+    voucher({ guid: "s0010", type: "Sales", number: "MUI/25-26/0010", amount: "627360", date: "20250401",
+      entries: ledger(customer.ledgerName, "-627360", [["MUI/25-26/0010", "-627360", "New Ref"]]), inventory: invLine("10") }),
+    voucher({ guid: "s0011", type: "Sales", number: "MUI/25-26/0011", amount: "349951", date: "20250401",
+      entries: ledger(customer.ledgerName, "-349951", [["MUI/25-26/0011", "-349951", "New Ref"]]), inventory: invLine("5.39") }),
+    voucher({ guid: "r43", type: "Receipt", number: "43", amount: "969616", date: "20250403",
+      entries: ledger(customer.ledgerName, "969616", [["MUI/25-26/0010", "627360"], ["MUI/25-26/0011", "342256"]]) }),
+    voucher({ guid: "cn4", type: "Credit Note", number: "4", amount: "7695", date: "20250616",
+      narration: "Being Amount credited twds Discount allowed vide B.No.010, 011 (15.390 x 500/-)",
+      entries: ledger(customer.ledgerName, "7695", [["MUI/25-26/0011", "7695"]]) + ledger("Discount Allowed", "-7695") }),
+  ];
+  const res = await runWithMockTally({ "https://current-tally.invalid": v }, async () => {
+    const ev = await fetchLiveCdEvidence({ payload: { voucherScope: { ...baseScope, dateFrom: "2025-04-01", dateTo: "2025-06-20" } } }, baseContext);
+    return evaluateCashDiscountSettlements(rule, "2025-07-01", ev.invoices, ev.customerCredits);
+  });
+  const row0010 = res.results.find((r) => r.invoiceNumber === "MUI/25-26/0010");
+  assert.equal(row0010.status, "credit_note_review");
+  assert.equal(row0010.creditNoteReferences[0].voucherNumber, "4");
+  assert.equal(res.candidates.length, 0);
+});
+
+test("1A: Late ₹0 bill with 'difference size' adjustment stays not_eligible, not credit_note_review (Ramyaa 1838)", async () => {
+  const v = [
+    voucher({ guid: "s1838", type: "Sales", number: "MUI/26-27/1838", amount: "255052", date: "20260528",
+      entries: ledger(customer.ledgerName, "-255052", [["MUI/26-27/1838", "-255052", "New Ref"]]), inventory: invLine("4.18") }),
+    voucher({ guid: "cn88", type: "Credit Note", number: "88", amount: "33958", date: "20260717",
+      narration: "Being amount credited twds difference size.",
+      entries: ledger(customer.ledgerName, "33958", [["MUI/26-27/1838", "33958"]]) + ledger("Sales", "-33958") }),
+  ];
+  const res = await runWithMockTally({ "https://current-tally.invalid": v }, async () => {
+    const ev = await fetchLiveCdEvidence({ payload: { voucherScope: { ...baseScope, dateFrom: "2026-05-28", dateTo: "2026-07-20" } } }, baseContext);
+    return evaluateCashDiscountSettlements(rule, "2026-07-25", ev.invoices, ev.customerCredits);
+  });
+  assert.equal(res.results[0].status, "not_eligible");
+  assert.equal(res.results[0].creditNoteReferences[0].purpose, "adjustment");
+});
+
+test("1B: Split New Ref inside ONE receipt + Credit Note advance draw + prior-FY advance all settle invoices (Shri Hari 0038/0068 & Dhanalakshmi 5716)", async () => {
+  const priorFyVouchers = [
+    voucher({ guid: "r360", type: "Receipt", number: "360", amount: "507752", date: "20260330",
+      entries: ledger(customer.ledgerName, "507752", [["360", "507752", "New Ref"]]) }),
+  ];
+  const currentFyVouchers = [
+    // 0038 draws prior-FY R360 (507752) + R5 (60000) + R16 (32096) = 599848
+    voucher({ guid: "s0038", type: "Sales", number: "MUI/26-27/0038", amount: "599848", date: "20260401",
+      entries: ledger(customer.ledgerName, "-599848", [["360", "-507752", "Agst Ref"], ["MUI/26-27/0038", "-92096", "New Ref"]]), inventory: invLine("9.02") }),
+    voucher({ guid: "r5", type: "Receipt", number: "5", amount: "60000", date: "20260401",
+      entries: ledger(customer.ledgerName, "60000", [["MUI/26-27/0038", "60000"]]) }),
+    // R16 has TWO New Ref "16" lines inside ONE receipt (547218 + 20534 = 567752)
+    voucher({ guid: "r16", type: "Receipt", number: "16", amount: "599848", date: "20260402",
+      entries: ledger(customer.ledgerName, "599848", [["16", "547218", "New Ref"], ["MUI/26-27/0038", "32096"], ["16", "20534", "New Ref"]]) }),
+    voucher({ guid: "s0068", type: "Sales", number: "MUI/26-27/0068", amount: "734319", date: "20260402",
+      entries: ledger(customer.ledgerName, "-734319", [["16", "-567752", "Agst Ref"], ["MUI/26-27/0068", "-166567", "New Ref"]]), inventory: invLine("10.73") }),
+    voucher({ guid: "r73", type: "Receipt", number: "73", amount: "166567", date: "20260404",
+      entries: ledger(customer.ledgerName, "166567", [["MUI/26-27/0068", "166567"]]) }),
+    // 5716 draws CN 20 New Ref (2505) + R243 (820676) = 823181
+    voucher({ guid: "cn20", type: "Credit Note", number: "20", amount: "2505", date: "20260403",
+      narration: "Earlier credit", entries: ledger(customer.ledgerName, "2505", [["20", "2505", "New Ref"]]) + ledger("Discount Allowed", "-2505") }),
+    voucher({ guid: "s5716", type: "Sales", number: "MUI/26-27/5716", amount: "823181", date: "20260405",
+      entries: ledger(customer.ledgerName, "-823181", [["20", "-2505", "Agst Ref"], ["MUI/26-27/5716", "-820676", "New Ref"]]), inventory: invLine("12.39") }),
+    voucher({ guid: "r243", type: "Receipt", number: "243", amount: "820676", date: "20260406",
+      entries: ledger(customer.ledgerName, "820676", [["MUI/26-27/5716", "820676"]]) }),
+  ];
+  const ctx = {
+    ...baseContext,
+    resolveTarget: async (comp) => comp.name === "FY 25-26"
+      ? { config: { tallyUrl: "https://prior-tally.invalid" }, activeCompany: { name: "FY 25-26" } }
+      : null,
+  };
+  const scope = {
+    ...baseScope,
+    dateFrom: "2026-04-01",
+    dateTo: "2026-04-10",
+    priorContinuation: { company: { name: "FY 25-26", guid: "g", booksFrom: "2025-04-01" }, dateFrom: "2026-03-25", dateTo: "2026-03-31" },
+  };
+  const res = await runWithMockTally({
+    "https://current-tally.invalid": currentFyVouchers,
+    "https://prior-tally.invalid": priorFyVouchers,
+  }, async () => {
+    const ev = await fetchLiveCdEvidence({ payload: { voucherScope: scope } }, ctx);
+    return evaluateCashDiscountSettlements(rule, "2026-04-15", ev.invoices, ev.customerCredits);
+  });
+  const byNo = new Map(res.results.map((r) => [r.invoiceNumber, r]));
+  assert.equal(byNo.get("MUI/26-27/0038").paidByDeadline, "599848.00");
+  assert.equal(byNo.get("MUI/26-27/0038").category, "full_payment");
+  assert.equal(byNo.get("MUI/26-27/0068").paidByDeadline, "734319.00");
+  assert.equal(byNo.get("MUI/26-27/0068").category, "full_payment");
+  assert.equal(byNo.get("MUI/26-27/5716").paidByDeadline, "823181.00");
+  assert.equal(byNo.get("MUI/26-27/5716").category, "full_payment");
+});
+
+test("1B: Negative Agst Ref offset on receipt records bank RTGS and credit offset (Mm Steel 10237)", async () => {
+  const v = [
+    voucher({ guid: "s10237", type: "Sales", number: "MUI/25-26/10237", amount: "682183", date: "20260123",
+      entries: ledger(customer.ledgerName, "-682183", [["MUI/25-26/10237", "-682183", "New Ref"]]), inventory: invLine("11.05") }),
+    voucher({ guid: "r433", type: "Receipt", number: "433", amount: "676658", date: "20260124",
+      entries: ledger(customer.ledgerName, "676658", [["522", "-12610"], ["MUI/25-26/10237", "689268"]]) }),
+  ];
+  const res = await runWithMockTally({ "https://current-tally.invalid": v }, async () => {
+    const ev = await fetchLiveCdEvidence({ payload: { voucherScope: { ...baseScope, dateFrom: "2026-01-23", dateTo: "2026-01-31" } } }, baseContext);
+    return evaluateCashDiscountSettlements(rule, "2026-02-05", ev.invoices, ev.customerCredits);
+  });
+  assert.equal(res.results[0].payments[0].receiptBankAmount, "676658.00");
+  assert.equal(res.results[0].payments[0].receiptCreditOffset, "12610.00");
+});
+
+test("1C: TOD counts upfront CD payments before CN is posted AND detects existing manual TOD CN in Tally", async () => {
+  assert.deepEqual(parseTodPeriod("Being amount credited twds TOD for the month of Apr - Jun' 25 (137.550 x 400)"), { periodStart: "2025-04-01", periodEnd: "2025-06-30" });
+  assert.deepEqual(parseTodPeriod("Being amount credited twds TOD for the month of July - Sep' 25 (98.820@350)"), { periodStart: "2025-07-01", periodEnd: "2025-09-30" });
+  assert.deepEqual(parseTodPeriod("Being amount credited twds TOD for the month of Jan'26 to Mar'26(30.970@250)"), { periodStart: "2026-01-01", periodEnd: "2026-03-31" });
+  assert.equal(isTodCreditNote({ voucherKind: "credit_note", narration: "Being amount credited twds TOD for the month of Jul - Sep' 25 (40.120@250)", sourcePayload: { ledgerEntries: [] } }), true);
+
+  const v = [
+    // Customer pays gross - ₹5,025 CD on Day 1 (NO CD CN posted yet!)
+    voucher({ guid: "s5686", type: "Sales", number: "MUI/25-26/5686", amount: "571557", date: "20250828",
+      entries: ledger(customer.ledgerName, "-571557", [["MUI/25-26/5686", "-571557", "New Ref"]]), inventory: invLine("30.00") }),
+    voucher({ guid: "r743", type: "Receipt", number: "743", amount: "556557", date: "20250829",
+      entries: ledger(customer.ledgerName, "556557", [["MUI/25-26/5686", "556557"]]) }),
+    // Existing manual TOD Credit Note already posted in Tally for Jul-Sep '25: 30 MT x 250 = ₹7,500
+    voucher({ guid: "cn115", type: "Credit Note", number: "115", amount: "7500", date: "20250930",
+      narration: "Being amount credited twds TOD for the month of July - Sep' 25 (30.000@250)",
+      entries: ledger(customer.ledgerName, "7500", [["115", "7500", "New Ref"]]) + ledger("Discount Allowed", "-7500") }),
+  ];
+  const todEvidence = await runWithMockTally({ "https://current-tally.invalid": v }, async () =>
+    fetchLiveTodEvidence({
+      payload: {
+        voucherScope: {
+          purpose: "live_tod_evaluation",
+          dateFrom: "2025-07-01",
+          dateTo: "2025-09-30",
+          customers: [customer],
+          eligibleStockItemGuids: ["steel"],
+          unitConversions: [{ uomCode: "MT", tonnesPerUnit: "1" }],
+          paymentCheck: { dueDays: 25, holidays: [], nonWorkingIsoWeekdays: [7], readTo: "2025-10-25" },
+          cdPaymentContext: { calendar: { activeHolidayDates: [], nonWorkingIsoWeekdays: [7] }, customerRates: { "cust-1": { amountPerTonne: "500", allowedWorkingDays: 3 } } },
+        },
+      },
+    }, baseContext),
+  );
+  const agg = todEvidence.customerAggregates[0];
+  assert.equal(agg.paymentChecks[0].counted, true);
+  assert.equal(agg.paymentChecks[0].expectedCashDiscountApplied, "15000.00");
+  assert.equal(agg.eligibleTonnes, "30");
+  assert.equal(agg.existingTodCreditNotes.length, 1);
+  assert.equal(agg.existingTodCreditNotes[0].voucherNumber, "115");
+
+  const todRule = {
+    id: "tod-1", companyId: "co-1", todBenefitBasis: "amount_per_eligible_tonne",
+    roundingScale: 2, roundingMethod: "half_up",
+    reviewCalendar: { activeHolidayDates: [], nonWorkingIsoWeekdays: [7] },
+    tiers: [{ id: "t1", minimumTonnes: "30", amountPerTonne: "250" }],
+  };
+  const evalResult = evaluateLocalTurnoverDiscount(todRule, "2025-10-15", "2025-07-01", "2025-09-30", [agg]);
+  assert.equal(evalResult.rows[0].status, "already_credited");
+  assert.ok(evalResult.rows[0].reasonCodes.includes("existing_tally_tod_credit_note"));
+});

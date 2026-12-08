@@ -44,7 +44,7 @@ export type CdSettlementRow = {
   category: Category; status: string; gstLastDate: string; gstDeadlinePassed: boolean;
   paymentCount: number; latestPaymentDate: string | null; reviewMessage: string | null;
   customerGroup?: string | null;
-  payments?: Array<{ voucherNumber: string | null; voucherType: string | null; date: string; amount: string; counted: boolean }>;
+  payments?: Array<{ voucherNumber: string | null; voucherType: string | null; date: string; amount: string; counted: boolean; receiptBankAmount?: string; receiptCreditOffset?: string }>;
   productLines?: Array<{ name: string; quantity: string; unit: string; tonnes: string }>;
 };
 type CreditNote = { id: string; status: string; amount: string; verified_voucher_number: string | null; verified_at?: string | null; failure_reason: string | null; progress?: { stage: "queued" | "creating" | "verifying"; label: string }; whatsapp?: { status: string; sentAt: string | null } | null };
@@ -159,20 +159,43 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   const openRulePanel = () => { setRuleOpen(true); void loadRule(); };
 
   const latestLoad = useRef(0);
-  const load = useCallback(async () => {
+  const [rowDetails, setRowDetails] = useState<Record<string, CdSettlementRow>>({});
+  const load = useCallback(async (fresh = false) => {
     const requestId = ++latestLoad.current;
     const token = await accessToken(); if (!token) return;
+    setError(null);
     try {
-      const result = await apiRequest<SettlementData>(token, `/api/companies/${company.id}/cash-discount/settlements`, { cache: "no-store", timeoutMs: 90_000 });
-      if (requestId === latestLoad.current) setData({ ...result, companyId: company.id });
+      const qs = fresh ? "?slim=1&fresh=1" : "?slim=1";
+      const result = await apiRequest<SettlementData>(token, `/api/companies/${company.id}/cash-discount/settlements${qs}`, { cache: fresh ? "no-store" : "default", timeoutMs: 90_000 });
+      if (requestId === latestLoad.current) {
+        setError(null);
+        setRowDetails({});
+        setData({ ...result, companyId: company.id });
+      }
     }
     catch (cause) { if (requestId === latestLoad.current) setError(userFacingError(cause, "Could not load Cash Discount results.")); }
     finally { if (requestId === latestLoad.current) setLoading(false); }
   }, [company.id, setError]);
-  useEffect(() => { setLoading(true); setData(null); setLiveRows(null); void load(); }, [companyKey, load]);
+  useEffect(() => { setLoading(true); setError(null); setData(null); setLiveRows(null); setRowDetails({}); void load(false); }, [companyKey, load]);
+  // Lazily load full payment/product lines when an invoice drawer opens (keeps main list payload ~6x smaller).
+  useEffect(() => {
+    if (!openGuid || liveRows || rowDetails[openGuid]) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = await accessToken();
+        if (!token || cancelled) return;
+        const result = await apiRequest<{ row: CdSettlementRow | null }>(token, `/api/companies/${company.id}/cash-discount/settlements?invoice=${encodeURIComponent(openGuid)}`, { timeoutMs: 30_000 });
+        if (!cancelled && result.row) {
+          setRowDetails((current) => ({ ...current, [openGuid]: result.row! }));
+        }
+      } catch { /* keep the summary row visible in the drawer */ }
+    })();
+    return () => { cancelled = true; };
+  }, [company.id, liveRows, openGuid, rowDetails]);
   const serverCheck = useServerCheck(company.id, "cd", tallyMode.mode === "server", accessToken, async (next) => {
     if (next.job.status === "succeeded" && next.run?.status === "completed") {
-      await load();
+      await load(true);
       setLiveRows(null);
     } else setError(next.message ?? "The server check did not finish. Review the result before starting another check.");
   });
@@ -206,7 +229,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
               return;
             }
             if (result.job.status !== "succeeded") throw new Error(result.job.error || "The saved discount check could not be verified.");
-            await load();
+            await load(true);
           } catch (cause) {
             if (active) setError(userFacingError(cause, "Could not verify the saved discount check."));
           }
@@ -227,7 +250,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
     let cancelled = false;
     let timer: number;
     const tick = async () => {
-      await load();
+      await load(true);
       if (!cancelled) timer = window.setTimeout(tick, 5_000);
     };
     timer = window.setTimeout(tick, 5_000);
@@ -286,7 +309,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
       });
       timings.saveMs = Math.round(performance.now() - saveStarted);
       await finishCalculationEvent(token, yid, eventId, { outcome: "succeeded", timings, connectorVersion: version });
-      await load();
+      await load(true);
       setLiveRows(null);
       const queued = saved.totals?.autoQueued ?? 0;
       setFlash(queued ? `${queued} Credit Note${queued === 1 ? " is" : "s are"} being created in Tally.` : "Cash Discount check saved. Create Credit Notes from the Full payment, Discounted payment and Short up to ₹10,000 lists.");
@@ -316,7 +339,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
       const token = await accessToken(); if (!token) return;
       await apiRequest(token, `/api/companies/${ownerId}/cash-discount/settlements/${candidateId}/credit-note`, { method: "POST", headers: { "Idempotency-Key": idempotencyKey() }, timeoutMs: 45_000 });
       setFlash(`Credit Note for ${row.customerName} (${row.invoiceNumber ?? "invoice"}) is queued for Tally.`);
-      await load();
+      await load(true);
     } catch (cause) { setError(userFacingError(cause, "Could not create this Credit Note.")); }
     finally { setBusyId(null); }
   };
@@ -336,7 +359,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
       const response = { queued, skipped, message };
       setFlash(`${response.message}${response.skipped ? ` ${response.skipped} changed since the check and ${response.skipped === 1 ? "was" : "were"} skipped.` : ""} Keep Tally open with ${company.tally_company_name}.`);
       setSelectedIds([]);
-      await load();
+      await load(true);
     } catch (cause) { setError(userFacingError(cause, "Could not create the selected Credit Notes.")); }
     finally { setBulkCreating(false); }
   };
@@ -409,7 +432,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   if (loading) return <DiscountLoading />;
 
   return <>
-    {error && <InlineMessage tone="error">{error}</InlineMessage>}
+    {error && <InlineMessage tone="error">{error} <Button className="button-quiet" onClick={() => void load()}>Try again</Button></InlineMessage>}
     {serverCheck.error && <InlineMessage tone="error">{serverCheck.error}</InlineMessage>}
     {serverCheck.state?.message && <InlineMessage tone="info">{serverCheck.state.message}</InlineMessage>}
     <WorkspacePageHeader title="Cash Discount" />
@@ -530,7 +553,8 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
       })()}
     </section>}
     {(() => {
-      const openRow = openGuid ? rows.find((row) => row.invoiceGuid === openGuid) ?? null : null;
+      const baseRow = openGuid ? rows.find((row) => row.invoiceGuid === openGuid) ?? null : null;
+      const openRow = baseRow ? (rowDetails[baseRow.invoiceGuid] ? { ...baseRow, ...rowDetails[baseRow.invoiceGuid], companyId: baseRow.companyId } : baseRow) : null;
       const openNote = openRow ? data?.creditNotes[openRow.invoiceGuid] : undefined;
       const openCandidate = openRow ? candidateByInvoice.get(openRow.invoiceGuid) : undefined;
       const openCanCreate = Boolean(openRow && creatableCandidate(openRow));
@@ -549,12 +573,12 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
           try {
             await submit("issue");
           } finally {
-            await load();
+            await load(true);
           }
           return;
         }
         await submit(action);
-        await load();
+        await load(true);
       };
       return <CdInvoicePanel reviewCompanyId={isAdministrator || isFinanceApprover ? openRow?.companyId ?? company.id : undefined} onRecheck={() => {
         if (phase || repairing) return;

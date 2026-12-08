@@ -9,16 +9,40 @@ export function paymentWindowStart(date) {
 
 export function settlementAllocations(voucher, customers, includeJournals) {
   const journal = voucher.voucherKind === "other" && /journal|payment/i.test(voucher.voucherTypeName || "");
-  if (voucher.status !== "posted" || !(["receipt", "payment"].includes(voucher.voucherKind) || (includeJournals && journal))) return [];
+  const isCreditNote = voucher.voucherKind === "credit_note";
+  if (voucher.status !== "posted" || !(["receipt", "payment"].includes(voucher.voucherKind) || isCreditNote || (includeJournals && journal))) return [];
+  // Track negative (debit) Agst Ref offsets on the same receipt per customer so the UI
+  // can distinguish actual bank RTGS received from an offset-inflated bill allocation.
+  const offsetsByCustomer = new Map();
+  if (["receipt", "payment"].includes(voucher.voucherKind)) {
+    for (const allocation of voucher.billAllocations) {
+      const owner = allocationCustomer(allocation, voucher, customers);
+      if (!owner) continue;
+      const isDebit = String(allocation.sourcePayload?.rawAmount || "").trim().startsWith("-");
+      if (isDebit && allocation.allocationType === "agst_ref") {
+        const prev = offsetsByCustomer.get(owner.customerId) ?? new Decimal(0);
+        offsetsByCustomer.set(owner.customerId, prev.plus(new Decimal(allocation.allocatedAmount || 0).abs()));
+      }
+    }
+  }
   return voucher.billAllocations.flatMap(allocation => {
     const owner = allocationCustomer(allocation, voucher, customers);
     if (!owner) return [];
     const isDebit = String(allocation.sourcePayload?.rawAmount || "").trim().startsWith("-");
-    if (isDebit && (journal || allocation.allocationType !== "agst_ref")) return [];
+    // Credit Notes only contribute positive New Ref / Advance balances that a later invoice
+    // explicitly draws against (Agst Ref Credit Notes are handled by matchCreditNotes).
+    if (isCreditNote) {
+      if (isDebit || !["advance", "new_ref"].includes(allocation.allocationType) || !allocation.billReference) return [];
+    } else if (isDebit && (journal || allocation.allocationType !== "agst_ref")) {
+      return [];
+    }
+    const creditOffset = offsetsByCustomer.get(owner.customerId);
+    const hasOffset = Boolean(!isDebit && creditOffset && creditOffset.gt(0));
     return [{ customerId: owner.customerId, allocationKey: allocation.allocationKey, receiptGuid: voucher.guid,
       receiptNumber: voucher.voucherNumber || null, receiptType: voucher.voucherTypeName || null, receiptDate: voucher.voucherDate,
       billReference: allocation.billReference || null, targetVoucherGuid: allocation.targetVoucherGuid || null,
-      targetVoucherNumber: allocation.targetVoucherNumber || null, allocationType: allocation.allocationType, allocatedAmount: allocation.allocatedAmount }];
+      targetVoucherNumber: allocation.targetVoucherNumber || null, allocationType: allocation.allocationType, allocatedAmount: allocation.allocatedAmount,
+      ...(hasOffset ? { receiptBankAmount: new Decimal(voucher.grossAmount || 0).abs().toFixed(2), receiptCreditOffset: creditOffset.toFixed(2) } : {}) }];
   });
 }
 
@@ -44,8 +68,17 @@ export function matchPayments(invoices, allocations, unresolvedInvoices = new Se
       if (matches.length === 1) append(matches[0], payment);
     } else if (["advance", "new_ref"].includes(payment.allocationType) && payment.billReference) {
       const key = refKey(payment.customerId, payment.billReference);
-      // Reused reference names cannot identify a single originating receipt.
-      advances.set(key, advances.has(key) ? null : { payment, draws: [], total: new Decimal(0) });
+      const existing = advances.get(key);
+      if (existing && existing.payment.receiptGuid === payment.receiptGuid) {
+        // Multiple split New Ref / Advance lines inside the SAME voucher belong to one advance.
+        existing.payment = {
+          ...existing.payment,
+          allocatedAmount: new Decimal(existing.payment.allocatedAmount).plus(payment.allocatedAmount).toFixed(),
+        };
+      } else {
+        // Reused reference names across DIFFERENT vouchers cannot identify a single originating receipt.
+        advances.set(key, advances.has(key) ? null : { payment, draws: [], total: new Decimal(0) });
+      }
     }
   }
   for (const invoice of invoices) {

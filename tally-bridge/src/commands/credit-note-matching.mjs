@@ -4,10 +4,43 @@ import Decimal from "decimal.js";
 export const CREDIT_NOTE_MATCHING_VERSION = 2;
 export const normalized = (value) => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 const cashDiscount = /\bcash\s*discount\b|\bc\s*\.?\s*d\.?\b/i;
-const otherDiscount = /\b(?:turnover|trade|quantity)\s*discount\b|\b(?:tod|rate\s*(?:diff(?:erence)?|adjustment)|price\s*(?:diff(?:erence)?|adjustment)|rebate)\b/i;
+const todDiscount = /\bturnover\s*discount\b|\btod\b/i;
+const otherDiscount = /\b(?:turnover|trade|quantity)\s*discount\b|\b(?:tod|rate\s*(?:diff(?:erence)?|adjustment)|price\s*(?:diff(?:erence)?|adjustment)|difference\s+size|size\s+diff(?:erence)?|shortage|damage|rebate)\b/i;
+const implicitCashDiscount = /\bdiscount\s*(?:allowed|issued)\b|\btwds\.?\s*discount\b/i;
+const perTonneRateFormula = /\(\s*\d+(?:\.\d+)?\s*(?:[x×@])\s*\d+/i;
+const genericAdjustmentWord = /\badjustment\b/i;
+const MONTH_NUM = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
 const identity = (guid, name, customer) => guid && customer.tallyLedgerGuid
   ? normalized(guid) === normalized(customer.tallyLedgerGuid)
   : Boolean(name && normalized(name) === normalized(customer.ledgerName));
+
+export function isTodCreditNote(note) {
+  if (note.voucherKind === "sales_return") return false;
+  const words = [note.narration, ...(note.sourcePayload?.ledgerEntries ?? []).filter((entry) => new Decimal(entry.amount || 0).lt(0)).map((entry) => entry.ledgerName)].join(" ");
+  return todDiscount.test(words) && !cashDiscount.test(words);
+}
+
+/** Parse a quarter/month range like "Apr - Jun' 25", "July - Sep' 25", or "Jan'26 to Mar'26" from a TOD Credit Note narration. */
+export function parseTodPeriod(narration) {
+  const text = String(narration ?? "");
+  const match = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s*(?:['’]?\s*(\d{2,4}))?\s*(?:-|–|—|to)\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s*['’]?\s*(\d{2,4})\b/i.exec(text);
+  if (!match) return null;
+  const startMonth = MONTH_NUM[match[1].toLowerCase().slice(0, 3)];
+  const endMonth = MONTH_NUM[match[3].toLowerCase().slice(0, 3)];
+  if (!startMonth || !endMonth) return null;
+  const toFullYear = (raw) => {
+    const n = Number(raw);
+    return raw.length === 2 ? 2000 + n : n;
+  };
+  const endYear = toFullYear(match[4]);
+  const startYear = match[2] ? toFullYear(match[2]) : (startMonth <= endMonth ? endYear : endYear - 1);
+  const lastDay = new Date(Date.UTC(endYear, endMonth, 0)).getUTCDate();
+  const pad = (n) => String(n).padStart(2, "0");
+  return {
+    periodStart: `${startYear}-${pad(startMonth)}-01`,
+    periodEnd: `${endYear}-${pad(endMonth)}-${pad(lastDay)}`,
+  };
+}
 
 export function customerForVoucher(voucher, customers) {
   const direct = customers.filter((customer) => identity(voucher.partyLedgerGuid, voucher.partyLedgerName, customer));
@@ -37,7 +70,17 @@ export function creditNotePurpose(note) {
   // name (for example "CD Traders") is not evidence of Cash Discount.
   const words = [note.narration, ...(note.sourcePayload?.ledgerEntries ?? []).filter((entry) => new Decimal(entry.amount || 0).lt(0)).map((entry) => entry.ledgerName)].join(" ");
   const cd = cashDiscount.test(words), other = otherDiscount.test(words);
-  return cd && !other ? "cash_discount" : other && !cd ? "adjustment" : "unclear";
+  if (cd && !other) return "cash_discount";
+  if (other && !cd) return "adjustment";
+  // Meenakshi routinely narrates Cash Discount Credit Notes as "Discount allowed" /
+  // "discount issued" / "twds Discount" alongside explicit bill serials (B.No. ...)
+  // or a per-MT formula like "(10.020 x 500)". Generic "Discount adjustment" stays unclear.
+  const narration = String(note.narration ?? "");
+  if (!other && !genericAdjustmentWord.test(narration) && implicitCashDiscount.test(narration)
+      && (narratedBillSerials(narration).size > 0 || perTonneRateFormula.test(narration))) {
+    return "cash_discount";
+  }
+  return "unclear";
 }
 
 function containsReference(text, reference) {
@@ -66,15 +109,28 @@ export function invoiceMatcher(invoices) {
   };
 }
 
+// Strip leading zeros on numeric bill serials so "B.No.010" matches "MUI/25-26/0010"
+// and "B.No.668" matches "MUI/26-27/0668" without ever matching "10" to "100".
+const normalizeSerial = (value) => String(value ?? "").trim().replace(/^0+(?=\d)/, "");
+
 // Tally users sometimes name full invoice numbers by just their serial after
 // "B.No." / "Bill No.". Read only the labelled list, never quantities or rates.
-function narratedBillSerials(text) {
+export function narratedBillSerials(text) {
   const serials = new Set();
   const lists = /\b(?:b(?:ill)?\.?\s*nos?\.?|invoices?(?:\s+nos?\.?)?|bills?)\s*[:#.-]?\s*(\d+(?![\w/-]|\.\d)(?:\s*(?:,|&|\band\b)\s*\d+(?![\w/-]|\.\d))*)/gi;
-  for (const list of text.matchAll(lists)) {
-    for (const number of list[1].match(/\d+/g)) serials.add(number);
+  for (const list of String(text ?? "").matchAll(lists)) {
+    for (const number of list[1].match(/\d+/g)) serials.add(normalizeSerial(number));
   }
   return serials;
+}
+
+function invoiceMatchesNarration(invoice, narration, serials) {
+  const refs = [invoice.tallyGuid, invoice.voucherNumber, ...(invoice.billReferences ?? [])].filter(Boolean);
+  return refs.some((ref) => {
+    const tail = String(ref).split("/").pop();
+    if (/^\d+$/.test(tail) && serials.has(normalizeSerial(tail))) return true;
+    return !/^\d+$/.test(ref) && containsReference(narration, ref);
+  });
 }
 
 /** Allocations establish amounts. Additional narrated invoices can require review. */
@@ -106,8 +162,10 @@ export function matchCreditNotes(invoices, notes, customers) {
     }
     if (!allocations.length && purpose === "cash_discount") {
       const customer = customerForVoucher(note, customers);
+      const narration = note.narration ?? "";
+      const serials = narratedBillSerials(narration);
       const possible = (byCustomer.get(customer?.customerId) ?? []).filter((invoice) => invoice.voucherDate <= note.voucherDate);
-      const matches = possible.filter((invoice) => [invoice.tallyGuid, invoice.voucherNumber, ...(invoice.billReferences ?? [])].some((ref) => containsReference(note.narration ?? "", ref)));
+      const matches = possible.filter((invoice) => invoiceMatchesNarration(invoice, narration, serials));
       if (matches.length === 1) {
         const entries = (note.sourcePayload?.ledgerEntries ?? []).filter((entry) => identity(entry.ledgerGuid, entry.ledgerName, customer));
         const amount = entries.length ? entries.reduce((total, entry) => total.plus(entry.amount || 0), new Decimal(0)) : new Decimal(note.grossAmount || 0).abs();
@@ -125,7 +183,7 @@ export function matchCreditNotes(invoices, notes, customers) {
           const refs = [invoice.voucherNumber, ...(invoice.billReferences ?? [])].filter(Boolean);
           // Do not override an authoritative target GUID on the same bill reference.
           if (owned.some(a => a.targetVoucherGuid && refs.some(ref => normalized(ref) === normalized(a.billReference)))) continue;
-          const named = refs.some(ref => serials.has(String(ref).split("/").pop()) ||
+          const named = refs.some(ref => serials.has(normalizeSerial(String(ref).split("/").pop())) ||
             (!/^\d+$/.test(ref) && containsReference(narration, ref)));
           if (named) add(invoice, 0, "narration", "Cash Discount Credit Note names this invoice but allocates its amount to other bills. Review before issuing another credit.");
         }

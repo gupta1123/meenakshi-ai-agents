@@ -38,13 +38,25 @@ export function evaluateLocalTurnoverDiscount(rule, evaluatedOn, periodStart, pe
     const achievedTier = orderedTiers.filter((tier) => eligibleTonnes.greaterThanOrEqualTo(tier.minimumTonnes)).at(-1) ?? null;
     const nextTier = orderedTiers.find((tier) => decimal(tier.minimumTonnes).greaterThan(eligibleTonnes)) ?? null;
     const missingUnits = Array.isArray(aggregate.missingUnits) ? aggregate.missingUnits : [];
-    const status = missingUnits.length || !reviewOpenDate ? "needs_review" : evaluatedOn < reviewOpenDate ? "tracking" : achievedTier ? "eligible" : "tracking";
+    const existingTodNotes = Array.isArray(aggregate.existingTodCreditNotes) ? aggregate.existingTodCreditNotes : [];
     const usesAmountPerTonne = rule.todBenefitBasis === "amount_per_eligible_tonne";
     const calculatedDiscount = !achievedTier
       ? decimal(0)
       : usesAmountPerTonne
         ? eligibleTonnes.mul(achievedTier.amountPerTonne)
         : eligibleTaxableValue.mul(achievedTier.percentage).div(100);
+    const existingTodAmount = existingTodNotes.reduce((sum, note) => sum.plus(decimal(note.amount)), decimal(0));
+    const hasExistingTod = existingTodNotes.length > 0;
+    const existingTodMatches = hasExistingTod && calculatedDiscount.gt(0) && existingTodAmount.minus(calculatedDiscount).abs().lte(1);
+    const status = existingTodMatches
+      ? "already_credited"
+      : hasExistingTod || missingUnits.length || !reviewOpenDate
+        ? "needs_review"
+        : evaluatedOn < reviewOpenDate
+          ? "tracking"
+          : achievedTier
+            ? "eligible"
+            : "tracking";
     return {
       customerId: aggregate.customerId,
       customerName: aggregate.customerLedgerName,
@@ -62,8 +74,13 @@ export function evaluateLocalTurnoverDiscount(rule, evaluatedOn, periodStart, pe
       eligibilityDeadline: reviewOpenDate,
       status,
       paymentChecks: Array.isArray(aggregate.paymentChecks) ? aggregate.paymentChecks : null,
+      ...(hasExistingTod ? { existingTodCreditNotes: existingTodNotes } : {}),
       excludedInvoices: aggregate.excludedInvoices ?? 0,
-      reasonCodes: [...(missingUnits.length ? ["approved_conversion_missing"] : []), ...(!achievedTier ? ["tier_not_achieved"] : [])],
+      reasonCodes: [
+        ...(missingUnits.length ? ["approved_conversion_missing"] : []),
+        ...(!achievedTier ? ["tier_not_achieved"] : []),
+        ...(existingTodMatches ? ["existing_tally_tod_credit_note"] : hasExistingTod ? ["existing_tally_tod_credit_note_mismatch"] : []),
+      ],
     };
   });
   return {

@@ -3,9 +3,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, CalendarDays, CheckCheck, ChevronRight, Eye, Layers, List, MessageSquare, Plus, RefreshCw, Search, Send, Sparkles, Trash2, Users } from "lucide-react";
 
-import { apiRequest, jsonBody } from "@/lib/api";
+import { apiRequest, getFreshAccessToken, jsonBody } from "@/lib/api";
 import { userFacingDetail, userFacingError, userLabel } from "@/lib/user-copy";
-import { supabase } from "@/lib/supabase";
 
 import { WorkspacePageHeader } from "./app-shell";
 import { useCompany } from "./company-context";
@@ -28,8 +27,7 @@ const idempotencyKey = () => globalThis.crypto?.randomUUID?.() ?? `meenakshi-mes
 const templateEvents = ["cd_shortfall", "cd_debit_note_created", "cd_credit_note_created", "tod_credit_note_created", "tod_tier_reached"] as const;
 
 async function accessToken() {
-  const { data } = await supabase?.auth.getSession() ?? { data: { session: null } };
-  return data.session?.access_token ?? null;
+  return getFreshAccessToken();
 }
 
 function defaultValues(eventType: string) {
