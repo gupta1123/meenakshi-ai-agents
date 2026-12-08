@@ -1362,7 +1362,7 @@ function TodResults({ scaleByRule, reference, rows: filteredRows, allRows, query
           <strong>{payment.counted}<em> / {payment.total}</em> counted</strong>
           {excludedCount > 0
             ? <button type="button" className="tod-row-excluded" aria-expanded={expanded} onClick={(event) => { event.stopPropagation(); setExpandedId(expanded ? null : proposal.id); }}><ChevronRight size={12} className="tod-row-caret" />{[payment.late && `${payment.late} late`, payment.partlyPaid && `${payment.partlyPaid} part-paid`, payment.unpaid && `${payment.unpaid} unpaid`].filter(Boolean).join(" · ")} · {formatTonnes(payment.excludedTonnes)} MT out</button>
-            : <small className="tod-row-allpaid">All paid on time</small>}
+            : <small className="tod-row-allpaid">{payment.total ? "All paid on time" : "No invoices to check"}</small>}
         </> : <small className="tod-row-muted">{savingDetails ? "Saving…" : "Not checked"}</small>}</div>}
         <div className="tod-row-amount"><strong>{formatMoney(proposal.calculated_discount_amount)}</strong>{formula && <small className="tod-row-formula">{formula}</small>}</div>
         <div className="tod-row-status">
@@ -1621,7 +1621,7 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
     const posting = detail?.creditNotePosting ?? null;
     const whatsappSent = ["sent", "delivered", "read", "whatsapp_sent"].includes(message?.status ?? "");
     const noteStatus: { label: string; tone: "muted" | "waiting" | "active" | "done" | "problem" } = !record.achieved_tier_id
-      ? { label: "No Credit Note · slab not reached", tone: "muted" }
+      ? { label: "Saved result · slab not reached", tone: "muted" }
       : !periodEnded ? { label: `Credit Note after ${creationAvailableOn}`, tone: "waiting" }
       : !posting ? { label: "Credit Note not created", tone: "waiting" }
       : ["failed", "correction_required", "reconciliation_required"].includes(posting.status) ? { label: "Credit Note needs attention in Tally", tone: "problem" }
@@ -1641,11 +1641,11 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
       const due = `Due ${shortDate(check.dueDate)}${check.shiftedFor.length ? ` (moved from ${shortDate(check.nominalDueDate)}, ${check.shiftedFor.map((item) => item.reason === "holiday" ? "holiday" : "Sunday").join(", ")})` : ""}`;
       const gap = check.paidInFullOn ? dayGap(check.dueDate, check.paidInFullOn) : null;
       const paid = check.paidInFullOn
-        ? `Paid in full ${shortDate(check.paidInFullOn)} · ${gap! > 0 ? `${gap} day${gap === 1 ? "" : "s"} late` : gap === 0 ? "on the due date" : `${-gap!} day${gap === -1 ? "" : "s"} early`}`
+        ? `Settlement recorded ${shortDate(check.paidInFullOn)} · ${gap! > 0 ? `${gap} day${gap === 1 ? "" : "s"} late` : gap === 0 ? "on the due date" : `${-gap!} day${gap === -1 ? "" : "s"} early`}`
         : Number(check.paidTotal) > 0 ? `Paid ${formatMoney(check.paidTotal)} · ${formatMoney(Math.max(0, Number(check.invoiceAmount) - Number(check.paidTotal)))} short` : "No payment yet";
       return { due, paid };
     };
-    const verdictLabel = (check: TodPaymentCheckRow) => check.counted ? "Counted" : check.reason === "paid_after_due_date" ? "Paid late" : check.reason === "partly_paid" ? "Partly paid" : "Not paid";
+    const verdictLabel = (check: TodPaymentCheckRow) => check.counted ? "Counted" : check.reason === "paid_after_due_date" ? "Settled late" : check.reason === "partly_paid" ? "Partly paid" : "Not paid";
     const paymentRow = (check: TodPaymentCheckRow) => {
       const words = paymentWords(check);
       return <article key={check.tallyGuid} className={check.counted ? "is-counted" : "is-excluded"}>

@@ -1,5 +1,7 @@
 "use client";
 
+import { cdPaymentUnmatched, cdResultAmount, cdWindowExpired } from "./cd-result-display";
+
 // Review one per-MT Cash Discount invoice without obscuring the decision with audit detail.
 import { useState } from "react";
 import type { Calendar } from "./types";
@@ -74,6 +76,8 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const [choices,setChoices] = useState<Record<string,string>>({});
   const bill = Number(row.invoiceAmount);
   const paid = Number(row.paidByDeadline);
+  const expired = cdWindowExpired(row);
+  const display = cdResultAmount(row);
   const discount = Number(row.discountAmount);
   const target = Number(row.discountedTarget);
   const credit = Number(row.creditAmount);
@@ -90,6 +94,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const daysAfter = (value: string) => Math.round((day(value).getTime() - day(row.invoiceDate).getTime()) / 86_400_000);
   const payments = [...(row.payments ?? [])].sort((left, right) => left.date.localeCompare(right.date));
   // The discount is GST-inclusive: taxable part = credit ÷ 1.18.
+  const onAccount = payments.filter(payment => payment.voucherType?.toLowerCase() === "on-account credit").reduce((sum, payment) => sum + Number(payment.amount), 0);
   const taxable = Math.round((credit / 1.18) * 100) / 100;
   const gst = Math.round((credit - taxable) * 100) / 100;
 
@@ -120,7 +125,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
     finally{setReviewBusy(false);}
   }
   // The badge already says "Discount earned" / "Paid in full", so those need no sentence.
-  const result = row.status === "credited" ? "An existing Cash Discount Credit Note is recorded in Tally."
+  const result = expired ? "The deadline has passed since the saved check. An updated calculation will show the outcome." : row.status === "credited" ? "An existing Cash Discount Credit Note is recorded in Tally."
     : row.creditNoteReviewRequired ? row.reviewMessage ?? "Review the existing Credit Note before any further credit."
     : row.category === "full_payment"
     ? credit > 0 ? null : "Run the Cash Discount check again to work out its Credit Note."
@@ -144,7 +149,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const listedNotes = (row.creditNoteReferences ?? []).filter(ref => !reviewable || !refs.includes(ref));
   const covered = resolved?.remaining === 0 || row.status === "credited";
   const badge = failed ? "Posting failed" : created ? "Created in Tally" : pending ? "Posting" : covered ? "Already credited"
-    : resolved ? "Review complete" : CATEGORY_LABEL[row.category] ?? row.category;
+    : resolved ? "Review complete" : expired ? "Window ended" : CATEGORY_LABEL[row.category] ?? row.category;
   const tone = failed ? "failed" : created || covered ? "created_verified" : pending ? "posting" : resolved ? "ready"
     : row.creditNoteReviewRequired || ["needs_review","over_ninety_percent"].includes(row.category) ? "needs_review"
     : ["discounted_payment","full_payment"].includes(row.category) ? "ready" : "not_started";
@@ -161,9 +166,11 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
       <header className={styles.hero}>
         <div className={styles.heroTop}>
           <StatusBadge status={tone}>{badge}</StatusBadge>
-          <span className={styles.heroAmount}><small>{showRemaining ? "Remaining credit" : row.status === "credited" ? "Already given" : row.creditNoteReviewRequired ? "Calculated discount" : row.category === "not_eligible" ? "Discount earned" : credit > 0 ? "Credit Note" : "Discount on offer"}</small><strong>{money(showRemaining ? resolved.remaining : row.status === "credited" ? Number(row.alreadyCredited) : row.category === "not_eligible" ? 0 : credit > 0 ? credit : discount)}</strong></span>
+          <span className={styles.heroAmount}><small>{created ? "Credit issued" : display.label}</small><strong>{money(created ? Number(note?.amount ?? credit) : display.amount)}</strong></span>
         </div>
         <p className={styles.heroFacts}>{facts}</p>
+        {onAccount > 0 && <p className={styles.heroContext}>Includes {money(onAccount)} of available on-account credit.</p>}
+        {credit > 0 && credit < discount && Math.abs(owed - credit) < 0.01 && <p className={styles.heroContext}>Payment shortfall limits the proposed credit to {money(credit)}.</p>}
         {result && !reviewable && <p className={styles.heroContext}>{result}</p>}
         {credit > 0 && !failed && <div className={styles.noteStatus}>
           {created ? <div className={styles.noteDone}>
@@ -175,7 +182,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
             : showRemaining && row.gstDeadlinePassed ? <span className={styles.noteHint}>Commercial posting pending verification.</span>
             : covered ? <StatusBadge status="created_verified">Already credited in Tally</StatusBadge>
             : <span className={row.gstDeadlinePassed ? styles.warn : styles.noteHint}>{row.gstDeadlinePassed ? `GST deadline passed ${longDate(row.gstLastDate)}` : `Create by ${longDate(row.gstLastDate)}`}</span>}
-          {canCreate && <Button disabled={busy} onClick={onCreate}>{busy ? "Queuing…" : "Create Credit Note"}</Button>}
+          {canCreate && <Button disabled={busy} onClick={onCreate}>{busy ? "Queuing…" : row.category === "over_ninety_percent" ? "Approve and create " + money(credit) : "Create Credit Note"}</Button>}
         </div>}
         {failed && <section className={styles.failure} aria-label="Posting failure">
           <p>{failureHelp}</p>
@@ -217,8 +224,8 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
           {resolved ? <><p>Eligible {money(resolved.eligible)} · Confirmed credit {money(resolved.credited)} · Remaining {money(resolved.remaining)}</p>
             {resolved.remaining>0 && !classifying && !row.gstDeadlinePassed && allowBalancePosting && onReview && (!note||note.status==="cancelled") && <Button disabled={reviewBusy} onClick={()=>void act("issue")}>Create credit note for {money(resolved.remaining)}</Button>}
           </> : onReview && refs.every(ref=>ref.evidenceKey) ? <>
-            {validAmounts && <p className={styles.remaining} aria-live="polite">{remaining > 0 ? `${money(remaining)} remaining` : "Discount already covered"}</p>}
-            <Button disabled={reviewBusy || !validAmounts} onClick={()=>void act(canIssueWithReview ? "issue" : "confirm")}>{canIssueWithReview ? `Create credit note for ${money(remaining)}` : validAmounts && remaining === 0 ? "Confirm already credited" : "Save confirmed amount"}</Button>
+            {validAmounts && <p className={styles.remaining} aria-live="polite">{remaining > 0 ? `${money(remaining)} remaining` : credit > 0 ? "Discount already covered" : "No credit available from the payment check"}</p>}
+            <Button disabled={reviewBusy || !validAmounts} onClick={()=>void act(canIssueWithReview ? "issue" : "confirm")}>{canIssueWithReview ? `Create credit note for ${money(remaining)}` : validAmounts && remaining === 0 && credit > 0 ? "Confirm already credited" : "Save confirmed amount"}</Button>
           </> : <p>{onReview?"Refresh the cash-discount check to load the Tally note details.":"Finance can confirm the amount already credited."}</p>}
           {reviewError && <p className={styles.error} role="alert">{reviewError}</p>}
         </section>}
@@ -229,8 +236,8 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
         <dl className={styles.ledger}>
           <div><dt>Invoice total</dt><dd>{money(bill)}</dd></div>
           {Number(row.adjustmentByDeadline) > 0 && <div><dt>Other Credit Notes by the deadline</dt><dd>− {money(Number(row.adjustmentByDeadline))}</dd></div>}
-          <div><dt>Discount <small>{formatTonnes(row.eligibleTonnes)} MT{row.amountPerTonne != null && ` × ₹${Number(row.amountPerTonne).toLocaleString("en-IN")}/MT`}</small></dt><dd>− {money(discount)}</dd></div>
-          <div className={styles.ledgerTotal}><dt>Amount due with discount</dt><dd>{money(target)}</dd></div>
+          <div><dt>Potential discount at the scheme rate <small>{formatTonnes(row.eligibleTonnes)} MT{row.amountPerTonne != null && ` × ₹${Number(row.amountPerTonne).toLocaleString("en-IN")}/MT`}</small></dt><dd>{money(discount)}</dd></div>
+          <div className={styles.ledgerTotal}><dt>Payment target to earn the full discount</dt><dd>{money(target)}</dd></div>
         </dl>
         {(row.productLines?.length ?? 0) > 0 && <details className={styles.details}>
           <summary>Products counted <span>{row.productLines!.length} line{row.productLines!.length === 1 ? "" : "s"} · {formatTonnes(row.eligibleTonnes)} MT</span></summary>
@@ -284,7 +291,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
         {paidLater > 1 && <p className={styles.paymentMeta}><span>{money(paidLater)} paid after the deadline, not counted.</span></p>}
         {laterPayments.length > 0 && <p className={styles.paymentMeta}><span>+{laterPayments.length} later payment{laterPayments.length === 1 ? "" : "s"} after {longDate(timelineEnd)}.</span></p>}
         {payments.length > 0 ? <details className={styles.details}>
-          <summary>Receipts <span>{payments.length} · {money(payments.reduce((sum, payment) => sum + Number(payment.amount), 0))}</span></summary>
+          <summary>Settlement entries <span>{payments.length} entries</span></summary>
           <ul className={styles.payments} aria-label="Payments against this invoice">
             {payments.map((payment, index) => <li key={`${payment.voucherNumber}-${payment.date}-${index}`} data-counted={payment.counted}>
               <div><strong>{payment.voucherType ?? "Payment"} {payment.voucherNumber ?? ""}</strong><small>{longDate(payment.date)} · day {daysAfter(payment.date)}</small></div>
@@ -294,7 +301,7 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
         </details> : row.paymentCount > 0
           // Results saved before payment details were kept: only the totals exist.
           ? <p className={styles.paymentMeta}><span>{row.paymentCount} payment{row.paymentCount === 1 ? "" : "s"} · {money(Number(row.paidToDate))}. Run the Cash Discount check again to see each payment on its day.</span></p>
-          : <p className={styles.paymentMeta}><span>No payment against this invoice in Tally yet.</span></p>}
+          : <p className={styles.paymentMeta}><span>{cdPaymentUnmatched(row) ? "Payment references in Tally need matching. No amount has been counted yet." : "No payment matched to this invoice in the saved check."}</span></p>}
       </section>
     </div>
   );
