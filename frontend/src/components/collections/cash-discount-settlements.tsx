@@ -33,14 +33,14 @@ const NO_GROUP = "__no_group__";
 
 type Category = "full_payment" | "discounted_payment" | "over_ninety_percent" | "awaiting_payment" | "not_eligible" | "needs_review";
 export type CdSettlementRow = {
-  companyId?: string; reviewRunId?: string;
+  companyId?: string; reviewRunId?: string; billReference?: string; customerId?: string;
   reviewedCredit?: { eligible:number; credited:number; remaining:number; amountsByNote?: Record<string,number> };
   customerName: string; invoiceGuid: string; invoiceNumber: string | null; invoiceDate: string;
   segmentLabel: string; windowWorkingDays: number; windowDeadline: string; windowOpen: boolean;
   invoiceAmount: string; eligibleTonnes: string; amountPerTonne: string; discountAmount: string; discountedTarget: string;
   paidByDeadline: string; paidToDate: string; alreadyCredited: string; creditAmount: string;
   invoiceAmountDue?: string; adjustmentByDeadline?: string; creditNoteReviewRequired?: boolean;
-  creditNoteReferences?: Array<{ canClassifyPurpose?: boolean; evidenceKey?: string; narration?:string; allocationDetails?:Array<{bill:string;amount:string}>; tallyGuid: string; voucherNumber: string | null; voucherDate: string; amount: string; noteAmount?: string; purpose?: string; matchedBy?: string; reviewReason?: string | null }>;
+  creditNoteReferences?: Array<{ canClassifyPurpose?: boolean; requiresAdjustmentRecheck?: boolean; evidenceKey?: string; narration?:string; allocationDetails?:Array<{bill:string;amount:string}>; tallyGuid: string; voucherNumber: string | null; voucherDate: string; amount: string; noteAmount?: string; purpose?: string; matchedBy?: string; reviewReason?: string | null }>;
   category: Category; status: string; gstLastDate: string; gstDeadlinePassed: boolean;
   paymentCount: number; latestPaymentDate: string | null; reviewMessage: string | null;
   customerGroup?: string | null;
@@ -505,7 +505,7 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
                 : canCreate && row.category === "over_ninety_percent" ? <Button className="button-secondary" onClick={() => setOpenGuid(row.invoiceGuid)}>Review proposed credit</Button>
                 : canCreate ? <Button className="button-secondary" disabled={busyId === candidate!.id} onClick={() => void createCreditNote(row, candidate!.id)}>{busyId === candidate!.id ? "Queuing…" : `Create ₹${Number(row.creditAmount).toLocaleString("en-IN")}`}</Button>
                 : requiresRecheck ? null
-                : <small>{row.category === "full_payment" && !Number(row.creditAmount) ? Number(row.discountAmount) > 0 ? "No credit amount saved" : "No discount" : ["full_payment", "discounted_payment", "over_ninety_percent"].includes(row.category) ? row.gstDeadlinePassed ? "GST deadline passed" : postingEnabled ? "Save the check first" : "Creation is off" : expired ? "Awaiting updated check" : row.category === "awaiting_payment" ? "Window open" : row.creditNoteReviewRequired && row.creditNoteReferences?.length ? "Review existing credit note" : row.category === "needs_review" ? row.reviewMessage ?? "Needs review" : "No discount"}</small>}
+                : <small>{cdPaymentUnmatched(row) ? "Review payment match" : row.creditNoteReviewRequired && row.creditNoteReferences?.length ? "Review Tally credit note" : row.category === "full_payment" && !Number(row.creditAmount) ? Number(row.discountAmount) > 0 ? "No credit amount saved" : "No discount" : ["full_payment", "discounted_payment", "over_ninety_percent"].includes(row.category) ? row.gstDeadlinePassed ? "Finance review for commercial credit" : postingEnabled ? "Save the check first" : "Creation is off" : expired ? "Awaiting updated check" : row.category === "awaiting_payment" ? "Window open" : row.category === "needs_review" ? row.reviewMessage ?? "Needs review" : "No discount"}</small>}
               {["full_payment", "discounted_payment", "over_ninety_percent"].includes(row.category) && note?.status !== "created_verified" && row.gstLastDate && (row.gstDeadlinePassed || daysUntil(row.gstLastDate) <= 30) && <small className="cd-gst-warning">{row.gstDeadlinePassed ? `GST deadline passed (${shortDate(row.gstLastDate)})` : `Create by ${shortDate(row.gstLastDate)} for GST`}</small>}
               {note?.status === "failed" && <small className="field-error">{/active Tally company does not match/i.test(note.failure_reason ?? "") ? `Tally had another company open. Open ${company.tally_company_name} in Tally, then create again.` : note.failure_reason ?? "Tally rejected it. Create again."}</small>}
             </div>
@@ -556,7 +556,11 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
         await submit(action);
         await load();
       };
-      return <CdInvoicePanel key={openRow?.invoiceGuid} onReview={isFinanceApprover || isAdministrator ? review : undefined} allowBalancePosting={postingEnabled && isAdministrator && !requiresRecheck} row={openRow} note={openNote} calendar={calendar} canCreate={openCanCreate} busy={Boolean(openCandidate && busyId === openCandidate.id)} companyName={company.tally_company_name} onCreate={() => { if (openRow && openCandidate) void createCreditNote(openRow, openCandidate.id); }} onClose={() => setOpenGuid(null)} />;
+      return <CdInvoicePanel reviewCompanyId={isAdministrator || isFinanceApprover ? openRow?.companyId ?? company.id : undefined} onRecheck={() => {
+        if (phase || repairing) return;
+        setOpenGuid(null);
+        void calculate();
+      }} checking={Boolean(phase) || repairing} key={openRow?.invoiceGuid} onReview={isFinanceApprover || isAdministrator ? review : undefined} allowBalancePosting={postingEnabled && isAdministrator && !requiresRecheck} row={openRow} note={openNote} calendar={calendar} canCreate={openCanCreate} busy={Boolean(openCandidate && busyId === openCandidate.id)} companyName={company.tally_company_name} onCreate={() => { if (openRow && openCandidate) void createCreditNote(openRow, openCandidate.id); }} onClose={() => setOpenGuid(null)} />;
     })()}
     <Dialog open={bulkConfirmOpen} onClose={() => setBulkConfirmOpen(false)} title={`Create ${selectedRows.length} Credit Note${selectedRows.length === 1 ? "" : "s"}?`} description="Review the selected invoices before anything is queued for Tally.">
       <div className="cd-bulk-confirm">

@@ -3,6 +3,7 @@
 import { cdPaymentUnmatched, cdResultAmount, cdWindowExpired } from "./cd-result-display";
 
 // Review one per-MT Cash Discount invoice without obscuring the decision with audit detail.
+import { BillReviewEvidence } from "./bill-review-evidence";
 import { useState } from "react";
 import type { Calendar } from "./types";
 import { Button, Drawer, StatusBadge, formatMoney, formatTonnes } from "./ui";
@@ -62,13 +63,16 @@ type BodyProps = {
   companyName: string;
   onCreate: () => void;
   allowBalancePosting?: boolean;
+  onRecheck?: () => void;
+  checking?: boolean;
+  reviewCompanyId?: string;
   onReview?: (action:"confirm"|"issue", decisions?:Record<string,{key:string;amount:string;reason:string}>, remaining?: number)=>Promise<void>;
 };
 
 export const cdInvoiceDescription = (row: CdSettlementRow) => `Invoice ${row.invoiceNumber ?? "—"} · ${longDate(row.invoiceDate)}${row.customerGroup ? ` · ${row.customerGroup}` : ""}`;
 
 /** The invoice check itself, without a drawer around it, so another drawer can show it as a step. */
-export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyName, onCreate, onReview, allowBalancePosting }: BodyProps) {
+export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyName, onCreate, onReview, allowBalancePosting, onRecheck, checking, reviewCompanyId }: BodyProps) {
   const [reviewBusy,setReviewBusy]=useState(false);
   const [reviewError,setReviewError]=useState("");
   const [amounts,setAmounts]=useState<Record<string,string>>({});
@@ -106,9 +110,13 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
   const reviewable=row.creditNoteReviewRequired && refs.length>0 && refs.every(ref=>ref.purpose==="cash_discount" || ref.canClassifyPurpose);
   const classifying = refs.some(ref => ref.canClassifyPurpose);
   const resolved=row.reviewedCredit;
+  const needsSourceReview = row.creditNoteReviewRequired && !resolved && !reviewable;
+  const unmatched = cdPaymentUnmatched(row);
+  const recheck = onRecheck && <Button className="button-secondary" disabled={checking} onClick={onRecheck}>Run updated Cash Discount calculation</Button>;
   const amountFor = (ref: typeof refs[number]) => amounts[ref.tallyGuid] ?? "";
   const validAmounts = refs.every(ref => {
     const value = amountFor(ref);
+    if (ref.requiresAdjustmentRecheck && choices[ref.tallyGuid] !== "full") return false;
     if (ref.canClassifyPurpose && choices[ref.tallyGuid] === "part" && !(Number(value) > 0 && Number(value) < Number(ref.amount))) return false;
     return /^\d{1,13}(?:\.\d{1,2})?$/.test(value) && Number(value) <= Number(ref.noteAmount);
   });
@@ -191,6 +199,19 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
           {note?.failure_reason && <details className={styles.details}><summary>Technical details</summary><p>{note.failure_reason}</p></details>}
         </section>}
       </header>
+      {(expired || unmatched || needsSourceReview) && <section className={styles.section}>
+        <h3>{unmatched ? "Review payment match" : needsSourceReview ? "Review credit in Tally" : "Update this result"}</h3>
+        {unmatched && <p>Open {row.customerName} in Tally and check the receipt allocations against bill {row.billReference || row.invoiceNumber}. Correct any ambiguous bill reference before recalculating.</p>}
+        {needsSourceReview && <>{refs.map(ref => <p key={ref.tallyGuid}>Check CN {ref.voucherNumber ?? "in Tally"} dated {longDate(ref.voucherDate)} for {money(Number(ref.noteAmount ?? ref.amount))}. Verify its discount ledger and the amount allocated to invoice {row.invoiceNumber}. Correct the voucher in Tally if either is wrong.</p>)}</>}
+        {expired && <p>The payment window has closed. Refresh the saved result to include payments recorded through {longDate(deadline)}.</p>}
+        {unmatched && reviewCompanyId && row.customerId && <BillReviewEvidence companyId={reviewCompanyId} customerGuid={row.customerId} from={addDays(row.invoiceDate, -90)} to={addDays(deadline, 30)} kind="receipt" />}
+        {recheck}
+      </section>}
+      {row.gstDeadlinePassed && !created && !pending && !covered && (!row.creditNoteReviewRequired || showRemaining) && credit > 0 && <section className={styles.section}>
+        <h3>Commercial credit review</h3>
+        <p>The GST posting window has closed. Finance must verify the commercial discount ledger and check existing credits before issuing any remaining amount.</p>
+        {reviewCompanyId && row.customerId && <BillReviewEvidence companyId={reviewCompanyId} customerGuid={row.customerId} from={row.invoiceDate} to={addDays(row.invoiceDate, 365)} kind="credit_note" />}
+      </section>}
         {reviewable && <section className={styles.review} aria-label="Review existing cash discount">
           <h3>{resolved ? "Confirmed credit notes" : "Existing credit review"}</h3>
           {!resolved && refs.some(ref => ref.purpose === "cash_discount" && Number(ref.amount) === 0) && <p>The cash discount already given for this invoice is unclear. Check the bill allocations below.</p>}
@@ -215,7 +236,11 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
                 </select>
               </label>}
             </>}
-            {!resolved && onReview && ref.evidenceKey && (!ref.canClassifyPurpose || choices[ref.tallyGuid]==="part") && <label className={styles.reviewLabel}>How much of CN {ref.voucherNumber} was for this invoice?
+            {!resolved && ref.requiresAdjustmentRecheck && ["part","other"].includes(choices[ref.tallyGuid]) && <div>
+              <p>This note falls within the payment window. Check how much Tally records as cash discount and how much as another adjustment. A change to the adjustment can affect the payment target and the advance available to other bills.</p>
+              {recheck}
+            </div>}
+            {!resolved && onReview && ref.evidenceKey && (!ref.canClassifyPurpose || (choices[ref.tallyGuid]==="part" && !ref.requiresAdjustmentRecheck)) && <label className={styles.reviewLabel}>How much of CN {ref.voucherNumber} was for this invoice?
               <span className={styles.reviewInput}><span aria-hidden="true">₹</span><input type="number" min="0" max={ref.noteAmount} step="0.01" value={amountFor(ref)} onChange={e=>setAmounts({...amounts,[ref.tallyGuid]:e.target.value})}/></span>
             </label>}
             {!resolved && onReview && ref.evidenceKey && !ref.canClassifyPurpose && <button className={styles.zeroCredit} type="button" onClick={()=>setAmounts({...amounts,[ref.tallyGuid]:"0"})}>Use ₹0 for this invoice</button>}
@@ -267,7 +292,6 @@ export function CdInvoiceBody({ row, note, calendar, canCreate, busy, companyNam
             <div><strong>{money(Number(existing.matchedBy === "unresolved" || !Number(existing.amount) ? existing.noteAmount ?? existing.amount : existing.amount))}</strong>{(existing.matchedBy === "unresolved" || !Number(existing.amount)) && <small>Note total · allocation needs review</small>}</div>
           </li>)}
         </ul>
-        {row.creditNoteReviewRequired && !resolved && !reviewable && <p className={styles.warn}>Review the existing notes before creating another Credit Note.</p>}
       </section>}
 
       <section className={styles.section} aria-labelledby="cd-payment">

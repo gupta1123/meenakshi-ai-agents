@@ -50,7 +50,22 @@ export async function GET(request: Request, context: RouteContext) {
     }
     if (customerId && !isUuid(customerId)) return jsonWithCors(request, { error: "customerId must be a UUID." }, { status: 400 });
 
-    let query = createSupabaseAdminClient()
+    const withBills = url.searchParams.get("billReview") === "1";
+    const customerGuid = readText(url.searchParams.get("customerGuid"), 200);
+    const db = createSupabaseAdminClient();
+    let partyId = customerId;
+    if (withBills) {
+      if ((!partyId && !customerGuid) || !dateFrom || !dateTo || !voucherKind) {
+        return jsonWithCors(request, { error: "Specify a customer, voucher type and period for bill review." }, { status: 400 });
+      }
+      if (!partyId) {
+        const party = await db.from("customers").select("id").eq("company_id", company.id).eq("tally_ledger_guid", customerGuid!).maybeSingle();
+        if (party.error) throw party.error;
+        if (!party.data) return jsonWithCors(request, { vouchers: [] });
+        partyId = party.data.id;
+      }
+    }
+    let query = db
       .from("tally_vouchers")
       .select("id, tally_guid, tally_master_id, tally_alter_id, voucher_number, voucher_kind, voucher_date, party_customer_id, linked_sales_voucher_id, status, taxable_product_value, gross_amount, created_at, updated_at")
       .eq("company_id", company.id)
@@ -60,10 +75,22 @@ export async function GET(request: Request, context: RouteContext) {
     if (dateFrom && dateTo) query = query.gte("voucher_date", dateFrom).lte("voucher_date", dateTo);
     if (voucherNumber) query = query.eq("voucher_number", voucherNumber);
     if (voucherKind) query = query.eq("voucher_kind", voucherKind);
-    if (customerId) query = query.eq("party_customer_id", customerId);
+    if (partyId) query = query.eq("party_customer_id", partyId);
+    if (withBills) query = query.eq("status", "posted");
 
     const { data, error } = await query;
     if (error) throw error;
+    if (withBills && data?.length) {
+      const bills = await db.from("tally_bill_allocations").select("source_voucher_id,bill_reference,allocated_amount")
+        .eq("company_id", company.id).eq("is_available", true).in("source_voucher_id", data.map(v => v.id))
+        .order("source_voucher_id").order("id").limit(501);
+      if (bills.error) throw bills.error;
+      const allocations = bills.data ?? [];
+      return jsonWithCors(request, { vouchers: data.map(v => ({
+        voucher_number: v.voucher_number, voucher_date: v.voucher_date, gross_amount: v.gross_amount,
+        bills: allocations.slice(0, 500).filter(b => b.source_voucher_id === v.id).map(b => ({ reference: b.bill_reference, amount: b.allocated_amount }))
+      })), limited: data.length === limit || allocations.length > 500 });
+    }
     return jsonWithCors(request, { vouchers: data ?? [] });
   } catch (error) {
     if (error instanceof MeenakshiAccessError) return jsonWithCors(request, { error: error.message }, { status: error.status });

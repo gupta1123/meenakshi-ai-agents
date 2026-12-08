@@ -13,6 +13,7 @@ import { describeCalculationFailure, finishCalculationEvent, startCalculationEve
 import { combineTodBootstraps, readLocalConnectorVersion, runLocalCashDiscount, runLocalTurnoverDiscount, type LocalCdBootstrap, type LocalCdInvoiceCheck, type LocalCdRow, type LocalTodBootstrap } from "@/lib/local-tally";
 import { useServerCheck } from "@/lib/use-server-check";
 
+import { BillReviewEvidence } from "./bill-review-evidence";
 import { AppShell, WorkspacePageHeader } from "./app-shell";
 import { useCompany } from "./company-context";
 import { useTallyMode, type TallyMode } from "@/lib/tally-mode";
@@ -1494,7 +1495,7 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
       await loadDetail();
       if (cancelled) return;
       setRefreshCompleted(true);
-      setRefreshMessage("Live Tally information is current. You can now create the Credit Note.");
+      setRefreshMessage("Tally verification completed. The updated customer result is ready.");
       setRefreshRun(null);
     })();
     return () => { cancelled = true; };
@@ -1674,6 +1675,12 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
           {missedChecks.length > 0 && remainingTonnes > 0 && <p className={`tod-payment-impact${missedTonnes >= remainingTonnes ? " is-problem" : ""}`}>{missedTonnes >= remainingTonnes
             ? `Paid on time, these ${missedChecks.length} invoices would have reached the next slab (${formatTonnes(remainingTonnes)} MT needed).`
             : `Even counted, these would not reach the next slab: ${formatTonnes(remainingTonnes)} MT is needed.`}</p>}
+          {missedChecks.length > 0 && <details className="tod-payment-counted">
+            <summary>Review a settlement in Tally</summary>
+            <p>Open the ledger for {whoFor}. Check the bill reference, date and amount on the receipt or credit note against each disputed invoice below. After any correction, verify the customer result for this quarter.</p>
+            {record.period_start && record.period_end && <BillReviewEvidence key={record.id} companyId={company.id} customerId={record.customer_id} from={record.period_start} to={new Date(Date.parse(record.period_end) + 90 * 86400000).toISOString().slice(0, 10)} kind="credit_note" />}
+            {canRefresh ? <Button className="button-secondary" disabled={busy || refreshIsActive} onClick={() => { setDrawerView("summary"); void action("refresh"); }}>Verify customer quarter</Button> : <p>An administrator can verify the quarter after Finance reviews the entries.</p>}
+          </details>}
           <p className="tod-payment-rule">Counts only invoices paid in full within 25 days. A due date on a Sunday or holiday moves to the next working day.</p>
           {missedChecks.length > 0 && <section><p className="eyebrow">Not counted · {missedChecks.length}</p><div className="tod-payment-list"><ShowMore items={missedChecks} render={paymentRow} /></div></section>}
           {countedChecks.length > 0 && <details className="tod-payment-counted" open={!missedChecks.length}>
