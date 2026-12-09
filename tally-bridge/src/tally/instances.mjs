@@ -13,7 +13,7 @@ const clean = (value) => String(value ?? "").trim().toLowerCase();
 
 export function createTallyInstances({
   configuredUrl, listUrls = localTallyUrls, probe = probeTallyCompanies,
-  now = Date.now, ttlMs = 60_000, probeTimeoutMs = 3000,
+  now = Date.now, ttlMs = 60_000, probeTimeoutMs = 8000,
 } = {}) {
   let entries = [];
   let readAt = 0;

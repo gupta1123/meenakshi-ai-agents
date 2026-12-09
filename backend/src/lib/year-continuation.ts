@@ -28,6 +28,20 @@ export function continuationWindow(successor: { name: string; guid: string; book
   return { company: successor, dateFrom: successor.booksFrom, dateTo: throughDate < horizon ? throughDate : horizon };
 }
 
+/** End date in the current FY for post-period Credit-Note-only scans (Finance often posts CD/TOD CNs months later). */
+export function creditNoteReadEnd(booksFrom: string | null | undefined, today = new Date().toISOString().slice(0, 10)) {
+  if (!booksFrom) return today;
+  const yearEnd = booksYearEnd(booksFrom);
+  return today < yearEnd ? today : yearEnd;
+}
+
+/** Next-FY Credit-Note-only window for catching late-booked manual TOD Credit Notes (e.g., FY 25-26 Q2 CN posted in Sep 2026). */
+export function creditNoteContinuationWindow(successor: { name: string; guid: string; booksFrom: string }, today = new Date().toISOString().slice(0, 10)): YearContinuation | null {
+  if (!today || today < successor.booksFrom) return null;
+  const yearEnd = booksYearEnd(successor.booksFrom);
+  return { company: successor, dateFrom: successor.booksFrom, dateTo: today < yearEnd ? today : yearEnd };
+}
+
 export async function loadYearSuccessor(company: { organization_id?: string | null; tally_company_guid: string | null; tally_books_from?: string | null }, organizationId: string) {
   if (!company.tally_company_guid || !company.tally_books_from) return null;
   const { data, error } = await createSupabaseAdminClient()

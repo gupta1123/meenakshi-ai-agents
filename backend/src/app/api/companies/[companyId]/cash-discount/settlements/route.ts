@@ -14,6 +14,33 @@ export function OPTIONS(request: Request) { return optionsWithCors(request); }
  * Latest per-MT Cash Discount check (docs/CD_LOGIC.md): every checked invoice
  * with its category, plus the Credit Note status of each invoice.
  */
+const SLIM_CD_ROW_SELECT = [
+  "invoiceGuid:invoice_guid", "invoiceNumber:invoice_number", "invoiceDate:invoice_date",
+  "customerId:customer_id", "customerName:customer_name", "customerGroup:customer_group",
+  "segmentLabel:segment_label", "category", "status",
+  "billReference:row_data->>billReference",
+  "windowWorkingDays:row_data->windowWorkingDays",
+  "windowDeadline:row_data->>windowDeadline",
+  "windowOpen:row_data->windowOpen",
+  "invoiceAmount:row_data->>invoiceAmount",
+  "invoiceAmountDue:row_data->>invoiceAmountDue",
+  "adjustmentByDeadline:row_data->>adjustmentByDeadline",
+  "eligibleTonnes:row_data->>eligibleTonnes",
+  "amountPerTonne:row_data->>amountPerTonne",
+  "discountAmount:row_data->>discountAmount",
+  "discountedTarget:row_data->>discountedTarget",
+  "paidByDeadline:row_data->>paidByDeadline",
+  "paidToDate:row_data->>paidToDate",
+  "alreadyCredited:row_data->>alreadyCredited",
+  "creditAmount:row_data->>creditAmount",
+  "gstLastDate:row_data->>gstLastDate",
+  "paymentCount:row_data->paymentCount",
+  "latestPaymentDate:row_data->>latestPaymentDate",
+  "reviewMessage:row_data->>reviewMessage",
+  "creditNoteReviewRequired:row_data->creditNoteReviewRequired",
+  "creditNoteReferences:row_data->creditNoteReferences",
+].join(",");
+
 function slimCdRow(row: Record<string, unknown>) {
   const { payments: _payments, productLines: _productLines, ...rest } = row;
   void _payments; void _productLines;
@@ -101,9 +128,13 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
     }
 
     // The check, candidates, Credit Notes, WhatsApp messages and credit reviews do not depend on each other.
+    // When slim=1, avoid downloading the multi-MB evaluation_runs.summary JSONB blob unless cd_settlement_rows has no rows for this run.
+    const runSelect = slim
+      ? "id, status, scheme_version_id, period_start, period_end, completed_at, created_at, creditNoteMatchingVersion:summary->creditNoteMatchingVersion, connectorVersion:summary->>connectorVersion, invoicesChecked:summary->invoicesChecked, notEligibleCount:summary->notEligibleCount, invoicePeriod:summary->invoicePeriod"
+      : "id, status, scheme_version_id, period_start, period_end, completed_at, created_at, summary";
     const [runResult, candidates, notes, messageResult, reviewResult] = await Promise.all([
       supabase.from("evaluation_runs")
-        .select("id, status, scheme_version_id, period_start, period_end, completed_at, created_at, summary")
+        .select(runSelect)
         .eq("company_id", company.id).eq("status", "completed").eq("summary->>cdDiscountBasis", "amount_per_tonne")
         .order("completed_at", { ascending: false }).limit(1),
       supabase.from("cash_discount_recovery_candidates").select("id, invoice_tally_guid, status, remaining_recovery, settlement_category")
@@ -119,7 +150,7 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
     ]);
     if (runResult.error) throw runResult.error;
     if (reviewResult.error) throw reviewResult.error;
-    const run = runResult.data?.[0] ?? null;
+    const run = (runResult.data?.[0] ?? null) as unknown as Record<string, unknown> | null;
     const byInvoice = new Map((reviewResult.data ?? []).map(review => [review.invoice_guid, review.decisions]));
     function annotate(row: Record<string,unknown>) {
       row.reviewRunId = run?.id;
@@ -149,17 +180,58 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
     if (!candidates || !notes || !messageResult) throw new Error("Cash Discount lists were not loaded.");
     if (candidates.error) throw candidates.error;
     if (notes.error) throw notes.error;
-    const summary = (run?.summary ?? {}) as Record<string, unknown>;
-    const { settlementResults, excludedInvoices, ...totals } = summary;
-    const allResults: Array<Record<string, unknown>> = [
-      ...(Array.isArray(settlementResults) ? settlementResults : []),
-      ...(Array.isArray(excludedInvoices) ? excludedInvoices : []),
-    ];
+
+    let totals: Record<string, unknown> = {};
+    let allResults: Array<Record<string, unknown>> = [];
+    let loadedFromIndexed = false;
+    if (slim && run?.id) {
+      const expectedCount = Number(run.invoicesChecked ?? 0);
+      const pageCount = expectedCount > 0 ? Math.min(25, Math.ceil(expectedCount / 1000)) : 1;
+      const pageResponses = await Promise.all(
+        Array.from({ length: pageCount }, (_, pageIdx) =>
+          supabase.from("cd_settlement_rows")
+            .select(SLIM_CD_ROW_SELECT)
+            .eq("company_id", company.id)
+            .eq("run_id", String(run.id))
+            .order("invoice_date", { ascending: false })
+            .range(pageIdx * 1000, pageIdx * 1000 + 999),
+        ),
+      );
+      if (!pageResponses.some((r) => r.error)) {
+        const indexedRows = pageResponses.flatMap((r) => (r.data ?? []) as unknown as Array<Record<string, unknown>>);
+        if (indexedRows.length > 0 && (!expectedCount || indexedRows.length >= expectedCount)) {
+          loadedFromIndexed = true;
+          allResults = indexedRows;
+          totals = {
+            creditNoteMatchingVersion: run.creditNoteMatchingVersion ?? null,
+            connectorVersion: run.connectorVersion ?? null,
+            invoicesChecked: typeof run.invoicesChecked === "number" ? run.invoicesChecked : indexedRows.length,
+            notEligibleCount: typeof run.notEligibleCount === "number" ? run.notEligibleCount : undefined,
+            invoicePeriod: run.invoicePeriod ?? undefined,
+          };
+        }
+      }
+    }
+    if (!loadedFromIndexed) {
+      let summary = (run?.summary ?? null) as Record<string, unknown> | null;
+      if (slim && run?.id && !summary) {
+        const { data: fullRun, error: fullRunError } = await supabase.from("evaluation_runs")
+          .select("summary").eq("company_id", company.id).eq("id", String(run.id)).maybeSingle();
+        if (fullRunError) throw fullRunError;
+        summary = (fullRun?.summary ?? {}) as Record<string, unknown>;
+      }
+      const { settlementResults, excludedInvoices, ...restTotals } = (summary ?? {}) as Record<string, unknown>;
+      totals = restTotals;
+      allResults = [
+        ...(Array.isArray(settlementResults) ? settlementResults : []),
+        ...(Array.isArray(excludedInvoices) ? excludedInvoices : []),
+      ];
+    }
     const results = allResults.map(annotate);
     if (typeof totals.notEligibleCount !== "number") totals.notEligibleCount = results.filter(row => !keepCdSettlementRow(row)).length;
     if (typeof totals.invoicesChecked !== "number") totals.invoicesChecked = results.length;
-    if (!totals.invoicePeriod && run?.period_start && run.period_end) {
-      const { data: version } = await supabase.from("scheme_versions").select("effective_to").eq("id", run.scheme_version_id).maybeSingle();
+    if (!totals.invoicePeriod && typeof run?.period_start === "string" && typeof run.period_end === "string") {
+      const { data: version } = await supabase.from("scheme_versions").select("effective_to").eq("id", String(run.scheme_version_id ?? "")).maybeSingle();
       const endDate = version?.effective_to && version.effective_to < run.period_end ? version.effective_to : run.period_end;
       totals.invoicePeriod = { from: run.period_start, to: endDate };
     }

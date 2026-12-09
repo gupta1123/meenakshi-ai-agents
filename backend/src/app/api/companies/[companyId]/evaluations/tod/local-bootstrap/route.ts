@@ -1,10 +1,10 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireCurrentCheckPage } from "@/lib/check-page";
 import { MeenakshiAccessError, requireMeenakshiCompanyAccess } from "@/lib/authorization";
-import { loadLiveCdLocalBootstrap, loadLiveTodLocalBootstrap, type EvaluationRunRecord } from "@/lib/evaluation/evidence";
+import { loadLiveTodLocalBootstrap, type EvaluationRunRecord } from "@/lib/evaluation/evidence";
+import { enrichTodVoucherScope, loadTodScopeContext } from "@/lib/evaluation/tod-bootstrap-enrichment";
 import { isUuid } from "@/lib/security";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { continuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
 
 type RouteContext = { params: Promise<{ companyId: string }> };
 export function OPTIONS(request: Request) { return optionsWithCors(request); }
@@ -52,38 +52,11 @@ export async function GET(request: Request, context: RouteContext) {
     if (!isUuid(companyId)) return jsonWithCors(request, { error: "Invalid company id." }, { status: 400 });
     const { company, organization } = await requireMeenakshiCompanyAccess(request, companyId, ["administrator", "finance_approver"]);
     await requireCurrentCheckPage(request, company.id);
-    const [successor, predecessor] = await Promise.all([
-      loadYearSuccessor(company, organization.id),
-      loadYearPredecessor(company, organization.id),
-    ]);
     const url = new URL(request.url);
     const today = new Date().toISOString().slice(0, 10);
     const requestedAsOfDate = url.searchParams.get("asOfDate");
     const asOfDate = validDate(requestedAsOfDate) ? requestedAsOfDate : today;
-    // Load active per-MT CD segment rates so TOD recognizes upfront Cash Discount deductions.
-    const cdSyntheticRun: EvaluationRunRecord = {
-      id: "local-preview-cd",
-      company_id: company.id,
-      requested_by: null,
-      request_context: { schemeType: "cd", batch: true, evaluatedOn: today },
-      tally_master_refresh_run_id: null,
-      tally_voucher_refresh_run_id: null,
-    };
-    const cdPaymentContext = await loadLiveCdLocalBootstrap(cdSyntheticRun).then((cdBoot) => {
-      const rule = cdBoot.rule as { cdDiscountBasis?: string; calendar?: unknown; segments?: Array<{ allowedWorkingDays: number; amountPerTonne: string }>; customerSegments?: Record<string, number> };
-      if (rule?.cdDiscountBasis !== "amount_per_tonne" || !Array.isArray(rule.segments) || !rule.customerSegments) return null;
-      const customerRates: Record<string, { amountPerTonne: string; allowedWorkingDays: number }> = {};
-      const cdCustomers = ((cdBoot.voucherScope as { customers?: Array<{ customerId: string; ledgerName: string }> })?.customers ?? []);
-      for (const item of cdCustomers) {
-        const segIdx = rule.customerSegments[item.customerId];
-        const seg = segIdx === undefined ? null : rule.segments[segIdx];
-        if (!seg) continue;
-        const rate = { amountPerTonne: String(seg.amountPerTonne), allowedWorkingDays: Number(seg.allowedWorkingDays) };
-        customerRates[item.customerId] = rate;
-        if (item.ledgerName) customerRates[item.ledgerName.trim().toLowerCase()] = rate;
-      }
-      return Object.keys(customerRates).length ? { calendar: rule.calendar ?? null, customerRates } : null;
-    }).catch(() => null);
+    const scopeContext = await loadTodScopeContext(company, organization.id, today);
     const syntheticRun: EvaluationRunRecord = {
       id: "local-preview",
       company_id: company.id,
@@ -123,21 +96,12 @@ export async function GET(request: Request, context: RouteContext) {
       periods,
       batches: bootstrap.batches.map((batch) => ({
         ...batch,
-        voucherScope: (() => {
-          const scope = { ...batch.voucherScope, evaluationRunId: null } as Record<string, unknown>;
-          // Payments are read past the period end (paymentCheck.readTo); past the year end they sit in the next year's company.
-          const through = [scope.dateTo, (scope.paymentCheck as { readTo?: string } | undefined)?.readTo].filter((v): v is string => typeof v === "string").sort().at(-1) ?? "";
-          const window = successor ? continuationWindow(successor, through) : null;
-          const priorWindow = predecessor && company.tally_books_from
-            ? priorContinuationWindow(predecessor, company.tally_books_from, String(scope.dateFrom ?? ""))
-            : null;
-          return {
-            ...scope,
-            ...(window ? { continuation: window } : {}),
-            ...(priorWindow ? { priorContinuation: priorWindow } : {}),
-            ...(cdPaymentContext ? { cdPaymentContext } : {}),
-          };
-        })(),
+        voucherScope: enrichTodVoucherScope(
+          { ...batch.voucherScope, evaluationRunId: null } as Record<string, unknown>,
+          company,
+          scopeContext,
+          today,
+        ),
       })),
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {

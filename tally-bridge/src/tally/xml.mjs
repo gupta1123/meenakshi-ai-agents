@@ -131,30 +131,49 @@ export function buildCollectionExportXml({ collectionName, tallyType, fetchField
   ].join("");
 }
 
-export async function postTallyXml(tallyUrl, xml, { timeoutMs = DEFAULT_TIMEOUT_MS, redirect = "follow", operation = "Tally request" } = {}) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(String(tallyUrl).replace(/\/+$/, ""), {
-      method: "POST",
-      headers: { "content-type": "text/xml" },
-      body: xml,
-      signal: controller.signal, redirect,
-    });
-    const responseXml = await response.text();
-    const lineError = getTagText(responseXml, "LINEERROR");
-    if (!response.ok) throw new Error(`${operation} returned HTTP ${response.status}.`);
-    if (lineError) throw new Error(`${operation} failed: ${lineError}`);
-    if (!/<(?:ENVELOPE|RESPONSE|COLLECTION|RESULT|LISTOF)/i.test(responseXml)) {
-      throw new Error(`${operation} returned a non-XML response.`);
+function isRetryableTallyError(error) {
+  if (!error) return false;
+  if (error.name === "AbortError" || error.name === "TimeoutError") return true;
+  if (error instanceof TypeError) return true;
+  const msg = `${error.message ?? ""} ${error.cause?.code ?? ""} ${error.cause?.message ?? ""}`;
+  return /fetch failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|UND_ERR_|socket|terminated/i.test(msg);
+}
+
+export async function postTallyXml(tallyUrl, xml, { timeoutMs = DEFAULT_TIMEOUT_MS, redirect = "follow", operation = "Tally request", retries = 0, retryDelayMs = 2000 } = {}) {
+  // Never retry Tally write/Import envelopes; only read-only Export queries are safe to retry.
+  const isReadOnlyExport = /<TALLYREQUEST>\s*Export\s*<\/TALLYREQUEST>/i.test(String(xml ?? ""));
+  const maxAttempts = isReadOnlyExport ? Math.max(1, Number(retries) + 1) : 1;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(String(tallyUrl).replace(/\/+$/, ""), {
+        method: "POST",
+        headers: { "content-type": "text/xml" },
+        body: xml,
+        signal: controller.signal, redirect,
+      });
+      const responseXml = await response.text();
+      const lineError = getTagText(responseXml, "LINEERROR");
+      if (!response.ok) throw new Error(`${operation} returned HTTP ${response.status}.`);
+      if (lineError) throw new Error(`${operation} failed: ${lineError}`);
+      if (!/<(?:ENVELOPE|RESPONSE|COLLECTION|RESULT|LISTOF)/i.test(responseXml)) {
+        throw new Error(`${operation} returned a non-XML response.`);
+      }
+      return responseXml;
+    } catch (error) {
+      lastError = error?.name === "AbortError" ? new Error(`${operation} timed out after ${timeoutMs / 1000} seconds.`) : error;
+      if (attempt < maxAttempts && isRetryableTallyError(error)) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+        continue;
+      }
+      throw lastError;
+    } finally {
+      clearTimeout(timeout);
     }
-    return responseXml;
-  } catch (error) {
-    if (error?.name === "AbortError") throw new Error(`${operation} timed out after ${timeoutMs / 1000} seconds.`);
-    throw error;
-  } finally {
-    clearTimeout(timeout);
   }
+  throw lastError;
 }
 
 // Which financial period each open company covers, read as plain text so we can

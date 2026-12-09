@@ -5,7 +5,7 @@ import {BRIDGE_VERSION} from "../version.mjs";
 
 import { syncVouchers } from "./sync-vouchers.mjs";
 import { readContinuationAllocations, readPriorContinuationAdvances } from "./continuation.mjs";
-import { buildCollectionExportXml, extractBlocks, getAttribute, getTagText, postTallyXml } from "../tally/xml.mjs";
+import { readOpeningBalances } from "./opening-balances.mjs";
 import { sourceSalesLedgerName } from "./voucher-ledgers.mjs";
 import { CREDIT_NOTE_MATCHING_VERSION, allocationCustomer, creditNoteEvidence, creditNotePurpose, customerForVoucher, matchCreditNotes } from "./credit-note-matching.mjs";
 
@@ -13,45 +13,8 @@ const MAX_CHUNKS = 400;
 const MAX_INVOICES = 25_000;
 
 function normalized(value) { return String(value ?? "").trim().toLowerCase(); }
-function tallyString(value) { return `"${String(value ?? "").replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`; }
 // Vouchers whose "On Account" part belongs to the customer's own ledger.
 const ON_ACCOUNT_KINDS = new Set(["receipt", "payment", "sales", "sales_return", "credit_note", "debit_note"]);
-const OPENING_LEDGER_BATCH = 25;
-
-/**
- * Each customer's opening "On Account" balance (ledger opening less its
- * opening bills): + is credit the customer holds with us, − is a debit.
- * Tally XML gives credit as a positive amount and debit as a negative one.
- * One small Ledger request per batch of customers.
- */
-async function openingOnAccount(customers, context) {
-  const balances = new Map();
-  for (let index = 0; index < customers.length; index += OPENING_LEDGER_BATCH) {
-    if (context.isCancelled?.()) throw new Error("This Cash Discount check was stopped.");
-    const batch = customers.slice(index, index + OPENING_LEDGER_BATCH);
-    const xml = buildCollectionExportXml({
-      collectionName: "Meenakshi Opening Bills",
-      tallyType: "Ledger",
-      fetchFields: "Name,OpeningBalance,BillAllocations.Name,BillAllocations.OpeningBalance",
-      companyName: context.activeCompany?.name,
-      formulae: [{ name: "MeenakshiOpeningLedger", formula: batch.map((customer) => `($$IsEqual:$Name:${tallyString(customer.ledgerName)})`).join(" OR ") }],
-      filterNames: ["MeenakshiOpeningLedger"],
-    });
-    const response = await postTallyXml(context.config.tallyUrl, xml, { timeoutMs: 45_000, operation: "Read customer opening balances" });
-    for (const ledgerXml of extractBlocks(response, "LEDGER")) {
-      const name = getAttribute(ledgerXml.slice(0, ledgerXml.indexOf(">") + 1), "NAME") || getTagText(extractBlocks(ledgerXml, "NAME.LIST")[0] ?? "", "NAME");
-      const amountOf = (xml) => new Decimal(String(getTagText(xml, "OPENINGBALANCE") ?? "").replace(/[^0-9.-]/g, "") || 0);
-      const bills = extractBlocks(ledgerXml, "BILLALLOCATIONS.LIST");
-      let withoutBills = ledgerXml;
-      for (const bill of bills) withoutBills = withoutBills.replace(bill, "");
-      const opening = amountOf(withoutBills);
-      const billTotal = bills.reduce((total, bill) => total.plus(amountOf(bill)), new Decimal(0));
-      balances.set(normalized(name), opening.minus(billTotal));
-    }
-    await new Promise((resolve) => setTimeout(resolve, 300));
-  }
-  return balances;
-}
 export function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([key, nested]) => `${JSON.stringify(key)}:${canonicalJson(nested)}`).join(",")}}`;
@@ -224,6 +187,32 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
     makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays }) => ({ ...scope, dateFrom, dateTo, customers: eligibleCustomers, cursor: at, chunkDays }),
   });
   allocations.push(...priorAdvances.allocations);
+  // Read opening balances + opening advance bill allocations (e.g., prior-FY advances older than 60 days)
+  // BEFORE payment matching so both Opening On-Account credits and Opening Advance refs resolve in one pass.
+  const customerCredits = [...onAccount];
+  if (perMt && /-04-01$/.test(scope.dateFrom)) {
+    const invoiced = new Set(invoices.map((invoice) => invoice.customerId));
+    const needed = eligibleCustomers.filter((customer) => invoiced.has(customer.customerId));
+    if (needed.length) await context.betweenWindows?.();
+    const { onAccountBalances, openingAdvanceAllocations } = needed.length
+      ? await readOpeningBalances(needed, context, scope.dateFrom)
+      : { onAccountBalances: new Map(), openingAdvanceAllocations: [] };
+    for (const customer of needed) {
+      const balance = onAccountBalances.get(normalized(customer.ledgerName));
+      if (balance && !balance.isZero()) customerCredits.push({ customerId: customer.customerId, date: scope.dateFrom, amount: balance.toFixed(), source: "Opening on-account balance" });
+    }
+    // Add opening advance bills only when that (customerId, billReference) is not already resolved by a voucher advance.
+    const existingAdvanceRefs = new Set(
+      allocations
+        .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference)
+        .map((a) => `${a.customerId}|${normalized(a.billReference)}`),
+    );
+    for (const openingAdv of openingAdvanceAllocations) {
+      if (!existingAdvanceRefs.has(`${openingAdv.customerId}|${normalized(openingAdv.billReference)}`)) {
+        allocations.push(openingAdv);
+      }
+    }
+  }
   const unresolvedInvoices = new Set();
   const paymentsByInvoice = matchPayments(invoices, allocations, unresolvedInvoices);
   const notesByInvoice = perMt ? matchCreditNotes(invoices, creditNotes, eligibleCustomers) : new Map();
@@ -243,20 +232,6 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
     }),
     ...(perMt ? { creditNotes: notesByInvoice.get(invoice.tallyGuid) ?? [] } : {}),
   }));
-  // The ledger opening is the balance on the first day of the books (1 April),
-  // Only customers with invoices can use an opening balance. Later receipts
-  // against those invoices cannot establish what was free on their deadline.
-  const customerCredits = [...onAccount];
-  if (perMt && /-04-01$/.test(scope.dateFrom)) {
-    const invoiced = new Set(invoiceResults.map(invoice => invoice.customerId));
-    const needed = eligibleCustomers.filter(customer => invoiced.has(customer.customerId));
-    if(needed.length)await context.betweenWindows?.();
-    const openings = needed.length ? await openingOnAccount(needed, context) : new Map();
-    for (const customer of needed) {
-      const balance = openings.get(normalized(customer.ledgerName));
-      if (balance && !balance.isZero()) customerCredits.push({ customerId: customer.customerId, date: scope.dateFrom, amount: balance.toFixed(), source: "Opening on-account balance" });
-    }
-  }
   const sourceFingerprint = createHash("sha256").update(canonicalJson(customerCredits.length ? { invoices: invoiceResults, customerCredits } : invoiceResults)).digest("hex");
   return { mode: "live_cd_batch", connectorVersion:BRIDGE_VERSION, customerScope:scope.customerScope??null, creditNoteMatchingVersion: CREDIT_NOTE_MATCHING_VERSION, evaluationRunId: command.payload.evaluationRunId ?? null, ruleVersionId: scope.ruleVersionId ?? null, dateFrom: scope.dateFrom, dateTo: scope.dateTo, chunks, vouchersScanned, invoices: invoiceResults, customerCredits, ...(continued.status === "none" ? {} : { continuation: { status: continued.status, dateFrom: continued.dateFrom, dateTo: continued.dateTo, chunks: continued.chunks ?? 0, vouchersScanned: continued.vouchersScanned ?? 0 } }), sourceFingerprint };
 }

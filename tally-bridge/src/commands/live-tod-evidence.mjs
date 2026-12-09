@@ -4,7 +4,8 @@ import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
 
 import { syncVouchers } from "./sync-vouchers.mjs";
-import { readContinuationAllocations, readPriorContinuationAdvances } from "./continuation.mjs";
+import { readContinuationAllocations, readPostPeriodCreditNotes, readPriorContinuationAdvances } from "./continuation.mjs";
+import { readOpeningBalances } from "./opening-balances.mjs";
 import { sourceSalesLedgerName } from "./voucher-ledgers.mjs";
 import { allocationCustomer, creditNoteEvidence, customerForVoucher, isTodCreditNote, matchCreditNotes, parseTodPeriod } from "./credit-note-matching.mjs";
 import { workingDayDeadline } from "../local-cd-settlement-evaluator.mjs";
@@ -98,11 +99,23 @@ function checkPayments(pendingSales, allocations, paymentCheck, notes, customers
     // A discounted payment plus its Cash Discount Credit Note settles the
     // invoice (docs/CD_LOGIC.md §8): the Credit Note reduces what must be paid.
     const creditNotes = (notesByInvoice.get(voucher.guid) ?? []).filter((note) => note.purpose !== "sales_return" && new Decimal(note.amount).gt(0));
-    const cashDiscountCredit = creditNotes.filter((note) => note.purpose === "cash_discount").reduce((total, note) => total.plus(note.amount), new Decimal(0));
-    const otherNotes = creditNotes.filter((note) => note.purpose !== "cash_discount");
-    const otherCredit = otherNotes.reduce((total, note) => total.plus(note.amount), new Decimal(0));
-    const invoiceAmount = new Decimal(voucher.grossAmount || 0).abs().minus(cashDiscountCredit).minus(otherCredit);
     const { nominalDueDate, dueDate, shiftedFor } = todPaymentDueDate(voucher.voucherDate, paymentCheck);
+    // Cash Discount CNs and earlier-period TOD CNs represent already-earned discounts
+    // even when Finance posts the Credit Note voucher months later; other adjustments
+    // (shortage, damage, rate diff) settle on their own voucher date.
+    const isPreEarnedDiscountNote = (note) => {
+      if (note.purpose === "cash_discount") return true;
+      if (isTodCreditNote(note)) {
+        const parsed = parseTodPeriod(note.narration);
+        return Boolean(parsed && parsed.periodEnd <= dueDate);
+      }
+      return false;
+    };
+    const preEarnedDiscountCredit = creditNotes.filter(isPreEarnedDiscountNote).reduce((total, note) => total.plus(note.amount), new Decimal(0));
+    const cashDiscountCredit = creditNotes.filter((note) => note.purpose === "cash_discount").reduce((total, note) => total.plus(note.amount), new Decimal(0));
+    const otherNotes = creditNotes.filter((note) => !isPreEarnedDiscountNote(note));
+    const otherCredit = otherNotes.reduce((total, note) => total.plus(note.amount), new Decimal(0));
+    const invoiceAmount = new Decimal(voucher.grossAmount || 0).abs().minus(preEarnedDiscountCredit).minus(otherCredit);
     let paidTotal = new Decimal(0);
     let paidByDueDate = new Decimal(0);
     let paidInFullOn = null;
@@ -111,8 +124,8 @@ function checkPayments(pendingSales, allocations, paymentCheck, notes, customers
       paidTotal = paidTotal.plus(amount);
       if (payment.receiptDate <= dueDate) paidByDueDate = paidByDueDate.plus(amount);
     }
-    // An earned CD may be booked later; other adjustments settle on their own date.
-    let settlementTarget = new Decimal(voucher.grossAmount || 0).abs().minus(cashDiscountCredit);
+    // An earned CD or earlier-period TOD CN may be booked later; other adjustments settle on their own date.
+    let settlementTarget = new Decimal(voucher.grossAmount || 0).abs().minus(preEarnedDiscountCredit);
     let expectedCashDiscountApplied = new Decimal(0);
     if (cashDiscountCredit.eq(0) && entry.voucherTonnes.gt(0)) {
       const cdRate = cdRateForCustomer(cdPaymentContext, entry.aggregate);
@@ -246,6 +259,20 @@ export async function fetchLiveTodEvidence(command, context) {
   allocations.push(...continued.allocations);
   creditNotes.push(...(continued.creditNotes ?? []));
   if (paymentCheck) {
+    const postPeriodNotes = await readPostPeriodCreditNotes({
+      command, scope, context, readTo,
+      makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays, creditNotesOnly }) => ({
+        ...scope, dateFrom, dateTo, cursor: at, chunkDays, creditNotesOnly,
+        customerLedgerName: null, customers: scope.diagnosticTargeted ? requestedCustomers : null,
+      }),
+    });
+    const seenNoteGuids = new Set(creditNotes.map((note) => note?.guid).filter(Boolean));
+    for (const note of postPeriodNotes.creditNotes) {
+      if (note?.guid && !seenNoteGuids.has(note.guid)) {
+        seenNoteGuids.add(note.guid);
+        creditNotes.push(note);
+      }
+    }
     const pendingInvoices = pendingSales.map(({ voucher, aggregate }) => ({
       tallyGuid: voucher.guid, customerId: aggregate.customerId,
       advanceDraws: advanceDraws(voucher, aggregate.customerId, requestedCustomers),
@@ -256,6 +283,32 @@ export async function fetchLiveTodEvidence(command, context) {
       makeScope: ({ cursor: at, dateFrom, dateTo }) => ({ ...scope, dateFrom, customerLedgerName: null, customers: scope.diagnosticTargeted ? requestedCustomers : null, dateTo, cursor: at }),
     });
     allocations.push(...priorAdvances.allocations);
+    // If any invoice still draws an advance reference not found in this FY or the 60-day prior tail
+    // (e.g., an older prior-FY advance carried into Opening Bill Allocations), read Opening Bills
+    // ONLY for those specific customers.
+    const knownAdvanceRefs = new Set(
+      allocations
+        .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference)
+        .map((a) => `${a.customerId}|${normalized(a.billReference)}`),
+    );
+    const unmatchedCustomerIds = new Set();
+    for (const inv of pendingInvoices) {
+      for (const draw of inv.advanceDraws) {
+        if (draw.billReference && !knownAdvanceRefs.has(`${inv.customerId}|${normalized(draw.billReference)}`)) {
+          unmatchedCustomerIds.add(inv.customerId);
+        }
+      }
+    }
+    if (unmatchedCustomerIds.size > 0) {
+      const openingDate = context.activeCompany?.booksFrom || scope.dateFrom;
+      const neededCustomers = requestedCustomers.filter((c) => unmatchedCustomerIds.has(c.customerId));
+      const { openingAdvanceAllocations } = await readOpeningBalances(neededCustomers, context, openingDate);
+      for (const openingAdv of openingAdvanceAllocations) {
+        if (!knownAdvanceRefs.has(`${openingAdv.customerId}|${normalized(openingAdv.billReference)}`)) {
+          allocations.push(openingAdv);
+        }
+      }
+    }
   }
   // Detect manually posted TOD Credit Notes in Tally that already cover this period.
   const seenTodNoteGuids = new Set();

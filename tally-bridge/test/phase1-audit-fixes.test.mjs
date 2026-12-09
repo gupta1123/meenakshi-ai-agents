@@ -5,6 +5,7 @@ import { evaluateCashDiscountSettlements } from "../src/local-cd-settlement-eval
 import { fetchLiveTodEvidence } from "../src/commands/live-tod-evidence.mjs";
 import { evaluateLocalTurnoverDiscount } from "../src/local-tod-evaluator.mjs";
 import { isTodCreditNote, parseTodPeriod } from "../src/commands/credit-note-matching.mjs";
+import { postTallyXml } from "../src/tally/xml.mjs";
 
 const customer = { customerId: "cust-1", tallyLedgerGuid: "cust-1", ledgerName: "Test Customer" };
 const rule = {
@@ -246,4 +247,142 @@ test("1C: TOD counts upfront CD payments before CN is posted AND detects existin
   const evalResult = evaluateLocalTurnoverDiscount(todRule, "2025-10-15", "2025-07-01", "2025-09-30", [agg]);
   assert.equal(evalResult.rows[0].status, "already_credited");
   assert.ok(evalResult.rows[0].reasonCodes.includes("existing_tally_tod_credit_note"));
+});
+
+test("0.7.10 #1: TOD post-period Credit Note scan catches late Dec CD+Q1-TOD CNs AND next-FY Sep manual TOD CN", async () => {
+  // Reproduces C.M. Ceramic Q2 (5581 settled by Dec CN 185 CD + Dec CN 222 Q1 TOD, and next-FY Sep CN 122 Q2 TOD)
+  const fy2526 = [
+    voucher({ guid: "s5581", type: "Sales", number: "MUI/25-26/5581", amount: "575532", date: "20250825",
+      entries: ledger(customer.ledgerName, "-575532", [["MUI/25-26/5581", "-575532", "New Ref"]]), inventory: invLine("40.00") }),
+    voucher({ guid: "r707", type: "Receipt", number: "707", amount: "558464", date: "20250828",
+      entries: ledger(customer.ledgerName, "558464", [["MUI/25-26/5581", "558464"]]) }),
+    // Booked in Dec 2025 (AFTER Q2 readTo = 2025-10-25!)
+    voucher({ guid: "cn185", type: "Credit Note", number: "185", amount: "5060", date: "20251216",
+      narration: "Being Cash Discount allowed vide B.No.5581",
+      entries: ledger(customer.ledgerName, "5060", [["MUI/25-26/5581", "5060"]]) + ledger("Discount Allowed", "-5060") }),
+    voucher({ guid: "cn222", type: "Credit Note", number: "222", amount: "12008", date: "20251217",
+      narration: "Being amount credited twds TOD for the month of Apr - Jun' 25 (48.030 x 250)",
+      entries: ledger(customer.ledgerName, "12008", [["MUI/25-26/5581", "12008"]]) + ledger("Discount Allowed", "-12008") }),
+  ];
+  const fy2627 = [
+    // Booked in Sep 2026 in the NEXT FY company for FY 25-26 Q2!
+    voucher({ guid: "cn122", type: "Credit Note", number: "122", amount: "10000", date: "20260922",
+      narration: "Being amount credited twds TOD for the month of July - Sep' 25 (40.000@250)",
+      entries: ledger(customer.ledgerName, "10000", [["122", "10000", "New Ref"]]) + ledger("Discount Allowed", "-10000") }),
+  ];
+  const nextFyContext = {
+    ...baseContext,
+    resolveTarget: async (company) => company.booksFrom === "2026-04-01"
+      ? { config: { tallyUrl: "https://next-fy-tally.invalid" }, activeCompany: { name: company.name, guid: company.guid, booksFrom: company.booksFrom } }
+      : null,
+  };
+  const todEvidence = await runWithMockTally({ "https://current-tally.invalid": fy2526, "https://next-fy-tally.invalid": fy2627 }, async () =>
+    fetchLiveTodEvidence({
+      payload: {
+        voucherScope: {
+          purpose: "live_tod_evaluation",
+          dateFrom: "2025-07-01",
+          dateTo: "2025-09-30",
+          customers: [customer],
+          eligibleStockItemGuids: ["steel"],
+          unitConversions: [{ uomCode: "MT", tonnesPerUnit: "1" }],
+          paymentCheck: { dueDays: 25, holidays: [], nonWorkingIsoWeekdays: [7], readTo: "2025-10-25" },
+          creditNoteReadTo: "2026-03-31",
+          creditNoteContinuation: {
+            company: { name: "FY 26-27", guid: "co-guid", booksFrom: "2026-04-01" },
+            dateFrom: "2026-04-01",
+            dateTo: "2026-12-08",
+          },
+        },
+      },
+    }, nextFyContext),
+  );
+  const agg = todEvidence.customerAggregates[0];
+  assert.equal(agg.paymentChecks[0].counted, true);
+  assert.equal(agg.eligibleTonnes, "40");
+  assert.equal(agg.existingTodCreditNotes.length, 1);
+  assert.equal(agg.existingTodCreditNotes[0].voucherNumber, "122");
+  const todRule = {
+    id: "tod-1", companyId: "co-1", todBenefitBasis: "amount_per_eligible_tonne",
+    roundingScale: 2, roundingMethod: "half_up",
+    reviewCalendar: { activeHolidayDates: [], nonWorkingIsoWeekdays: [7] },
+    tiers: [{ id: "t1", minimumTonnes: "30", amountPerTonne: "250" }],
+  };
+  const evalResult = evaluateLocalTurnoverDiscount(todRule, "2026-12-08", "2025-07-01", "2025-09-30", [agg]);
+  assert.equal(evalResult.rows[0].status, "already_credited");
+});
+
+test("0.7.10 #2: Opening Advance bill allocation ('360') settles April invoice in both CD and TOD", async () => {
+  const originalFetch = globalThis.fetch;
+  const vouchers = [
+    voucher({ guid: "s0038", type: "Sales", number: "MUI/26-27/0038", amount: "599848", date: "20260401",
+      entries: ledger(customer.ledgerName, "-599848", [["360", "-507752", "Agst Ref"], ["MUI/26-27/0038", "-92096", "New Ref"]]), inventory: invLine("9.02") }),
+    voucher({ guid: "r5", type: "Receipt", number: "5", amount: "92096", date: "20260402",
+      entries: ledger(customer.ledgerName, "92096", [["MUI/26-27/0038", "92096"]]) }),
+  ];
+  const openingLedgerXml = `<LEDGER NAME="${xml(customer.ledgerName)}"><OPENINGBALANCE>507752.00</OPENINGBALANCE><BILLALLOCATIONS.LIST><NAME>360</NAME><OPENINGBALANCE>507752.00</OPENINGBALANCE></BILLALLOCATIONS.LIST></LEDGER>`;
+  globalThis.fetch = async (_url, request) => {
+    const body = String(request.body);
+    if (body.includes("<TYPE>Ledger</TYPE>")) return new Response(`<ENVELOPE>${openingLedgerXml}</ENVELOPE>`);
+    const from = /<SVFROMDATE TYPE="Date">(\d{8})/.exec(body)?.[1];
+    const to = /<SVTODATE TYPE="Date">(\d{8})/.exec(body)?.[1];
+    const selected = vouchers.filter((value) => {
+      const date = /<DATE>(\d{8})/.exec(value)?.[1];
+      return !from || (date >= from && date <= to);
+    });
+    return new Response(`<ENVELOPE>${selected.join("")}</ENVELOPE>`);
+  };
+  try {
+    const cdEv = await fetchLiveCdEvidence({ payload: { voucherScope: { ...baseScope, dateFrom: "2026-04-01", dateTo: "2026-04-10" } } }, baseContext);
+    const cdRes = evaluateCashDiscountSettlements(rule, "2026-04-15", cdEv.invoices, cdEv.customerCredits);
+    assert.equal(cdRes.results[0].paidByDeadline, "599848.00");
+    assert.equal(cdRes.results[0].category, "full_payment");
+
+    const todEv = await fetchLiveTodEvidence({
+      payload: {
+        voucherScope: {
+          purpose: "live_tod_evaluation",
+          dateFrom: "2026-04-01",
+          dateTo: "2026-04-10",
+          customers: [customer],
+          eligibleStockItemGuids: ["steel"],
+          unitConversions: [{ uomCode: "MT", tonnesPerUnit: "1" }],
+          paymentCheck: { dueDays: 25, holidays: [], nonWorkingIsoWeekdays: [7], readTo: "2026-05-05" },
+        },
+      },
+    }, baseContext);
+    assert.equal(todEv.customerAggregates[0].paymentChecks[0].counted, true);
+    assert.equal(todEv.customerAggregates[0].eligibleTonnes, "9.02");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("0.7.10 #3: postTallyXml retries transient socket failure on Export but never retries Import", async () => {
+  const originalFetch = globalThis.fetch;
+  let exportAttempts = 0;
+  let importAttempts = 0;
+  globalThis.fetch = async (_url, request) => {
+    const body = String(request.body);
+    if (body.includes("<TALLYREQUEST>Export</TALLYREQUEST>")) {
+      exportAttempts += 1;
+      if (exportAttempts === 1) throw new TypeError("fetch failed");
+      return new Response("<ENVELOPE><RESPONSE>ok</RESPONSE></ENVELOPE>");
+    }
+    importAttempts += 1;
+    throw new TypeError("fetch failed");
+  };
+  try {
+    const ok = await postTallyXml("http://tally.invalid", "<ENVELOPE><HEADER><TALLYREQUEST>Export</TALLYREQUEST></HEADER></ENVELOPE>", { retries: 2, retryDelayMs: 5 });
+    assert.ok(ok.includes("ok"));
+    assert.equal(exportAttempts, 2);
+
+    await assert.rejects(
+      postTallyXml("http://tally.invalid", "<ENVELOPE><HEADER><TALLYREQUEST>Import</TALLYREQUEST></HEADER></ENVELOPE>", { retries: 2, retryDelayMs: 5 }),
+      /fetch failed/,
+    );
+    assert.equal(importAttempts, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

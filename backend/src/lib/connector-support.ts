@@ -19,6 +19,8 @@ import { evaluateCashDiscountSettlements } from "@/lib/evaluation/cd-settlement.
 import { evaluateLocalTurnoverDiscount } from "@/lib/evaluation/support-tod.mjs";
 import { validateSupportEvidence } from "@/lib/connector-support-evidence";
 import { stopEvaluationRun } from "@/lib/evaluation/cancel-run";
+import { enrichTodVoucherScope, loadTodScopeContext } from "@/lib/evaluation/tod-bootstrap-enrichment";
+import { continuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
 
 export class SupportError extends Error {
   constructor(
@@ -239,18 +241,29 @@ export async function prepareSupportRequest(
     tally_master_refresh_run_id: null,
     tally_voucher_refresh_run_id: null,
   };
+  const { data: companyMeta } = await db
+    .from("companies")
+    .select("id, organization_id, tally_company_guid, tally_books_from")
+    .eq("id", companyId)
+    .maybeSingle();
   let bodies: Array<Record<string, unknown>>;
   if (schemeType === "cd") {
     if (input.save === true && asOfDate !== today)
       throw new SupportError(
         "Use today's date to refresh the normal CD results. Earlier dates are available as diagnostic runs.",
       );
-    const bootstrap = await loadLiveCdLocalBootstrap(
-      synthetic,
-      typeof input.ruleVersionId === "string" ? input.ruleVersionId : null,
-    );
+    const [bootstrap, successor, predecessor] = await Promise.all([
+      loadLiveCdLocalBootstrap(
+        synthetic,
+        typeof input.ruleVersionId === "string" ? input.ruleVersionId : null,
+      ),
+      companyMeta?.organization_id ? loadYearSuccessor(companyMeta, companyMeta.organization_id) : Promise.resolve(null),
+      companyMeta?.organization_id ? loadYearPredecessor(companyMeta, companyMeta.organization_id) : Promise.resolve(null),
+    ]);
     const scope = bootstrap.voucherScope as Record<string, unknown> & {
       customers: Array<{ customerId: string }>;
+      dateFrom?: string;
+      dateTo?: string;
     };
     const cs = scope.customers.filter(
       (c) => !partial || guids.has(c.customerId),
@@ -276,11 +289,17 @@ export async function prepareSupportRequest(
           409,
         );
     }
+    const cdCont = successor && scope.dateTo ? continuationWindow(successor, scope.dateTo) : null;
+    const cdPrior = predecessor && companyMeta?.tally_books_from && scope.dateFrom
+      ? priorContinuationWindow(predecessor, companyMeta.tally_books_from, scope.dateFrom)
+      : null;
     bodies = [
       {
         ...bootstrap,
         voucherScope: {
           ...scope,
+          ...(cdCont ? { continuation: cdCont } : {}),
+          ...(cdPrior ? { priorContinuation: cdPrior } : {}),
           customers: cs,
           diagnosticTargeted: partial,
           chunkDays: 7,
@@ -290,7 +309,12 @@ export async function prepareSupportRequest(
       },
     ];
   } else {
-    const bootstrap = await loadLiveTodLocalBootstrap(synthetic);
+    const [bootstrap, todScopeContext] = await Promise.all([
+      loadLiveTodLocalBootstrap(synthetic),
+      companyMeta?.organization_id
+        ? loadTodScopeContext(companyMeta, companyMeta.organization_id, today)
+        : Promise.resolve({ successor: null, predecessor: null, cdPaymentContext: null }),
+    ]);
     bodies = bootstrap.batches
       .map((b) => ({
         ...b,
@@ -298,15 +322,20 @@ export async function prepareSupportRequest(
         customers: b.customers.filter(
           (c) => !partial || selected.has(c.customerId),
         ),
-        voucherScope: {
-          ...b.voucherScope,
-          customers: b.customers.filter(
-            (c) => !partial || selected.has(c.customerId),
-          ),
-          diagnosticTargeted: partial,
-          chunkDays: 7,
-          pauseMs,
-        },
+        voucherScope: enrichTodVoucherScope(
+          {
+            ...b.voucherScope,
+            customers: b.customers.filter(
+              (c) => !partial || selected.has(c.customerId),
+            ),
+            diagnosticTargeted: partial,
+            chunkDays: 7,
+            pauseMs,
+          },
+          companyMeta ?? {},
+          todScopeContext,
+          today,
+        ),
       }))
       .filter((b) => b.customers.length > 0);
     if (

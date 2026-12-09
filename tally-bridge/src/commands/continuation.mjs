@@ -102,3 +102,64 @@ export async function readPriorContinuationAdvances({ command, scope, context, c
   }
   return { allocations, status: "read", dateFrom, dateTo, chunks, vouchersScanned };
 }
+
+function nextDayIso(date) {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() + 1);
+  return value.toISOString().slice(0, 10);
+}
+
+/**
+ * Lightweight Credit-Note-only scan after a TOD quarter's paymentCheck.readTo:
+ * Finance often books CD Credit Notes and quarterly TOD Credit Notes 2–12 months
+ * after a quarter closes (in the same FY or next FY). Scanning only Credit Notes
+ * (~200/year in 92-day chunks, no inventory fields) catches both late-booked CNs
+ * allocated to period bills and manual TOD Credit Notes already issued for the quarter.
+ */
+export async function readPostPeriodCreditNotes({ command, scope, context, readTo, makeScope, read = syncVouchers }) {
+  const creditNotes = [];
+  let chunks = 0;
+  let vouchersScanned = 0;
+
+  const scanRange = async (source, dateFrom, dateTo) => {
+    if (!DATE.test(String(dateFrom)) || !DATE.test(String(dateTo)) || dateTo < dateFrom) return;
+    let cursor = dateFrom;
+    let localChunks = 0;
+    while (cursor && localChunks < 12) {
+      await context.betweenWindows?.();
+      if (context.isCancelled?.()) throw new Error("This check was stopped.");
+      const result = await read({
+        ...command,
+        payload: {
+          ...command.payload,
+          syncRunId: command.payload?.voucherSyncRunId,
+          requestedScope: makeScope({ cursor, dateFrom, dateTo, chunkDays: 92, creditNotesOnly: true }),
+        },
+      }, source);
+      localChunks += 1;
+      chunks += 1;
+      vouchersScanned += result.vouchers.length;
+      for (const voucher of result.vouchers) {
+        if (voucher.voucherKind === "credit_note" && voucher.status === "posted") {
+          creditNotes.push(creditNoteEvidence(voucher));
+        }
+      }
+      cursor = result.cursorTo;
+    }
+  };
+
+  if (DATE.test(String(readTo)) && DATE.test(String(scope?.creditNoteReadTo)) && scope.creditNoteReadTo > readTo) {
+    await scanRange(context, nextDayIso(readTo), scope.creditNoteReadTo);
+  }
+
+  const nextFy = scope?.creditNoteContinuation;
+  if (nextFy && typeof nextFy === "object" && nextFy.company && DATE.test(String(nextFy.dateFrom)) && DATE.test(String(nextFy.dateTo)) && nextFy.dateTo >= nextFy.dateFrom && context.resolveTarget) {
+    const target = await context.resolveTarget(nextFy.company).catch(() => null);
+    if (target) {
+      const source = { ...context, config: target.config, activeCompany: target.activeCompany };
+      await scanRange(source, nextFy.dateFrom, nextFy.dateTo);
+    }
+  }
+
+  return { creditNotes, chunks, vouchersScanned };
+}
