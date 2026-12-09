@@ -109,6 +109,75 @@ function nextDayIso(date) {
   return value.toISOString().slice(0, 10);
 }
 
+function previousDayIso(date) {
+  const value = new Date(`${date}T00:00:00Z`);
+  value.setUTCDate(value.getUTCDate() - 1);
+  return value.toISOString().slice(0, 10);
+}
+
+function indianFyStart(date) {
+  const [year, month] = String(date).split("-").map(Number);
+  return `${month >= 4 ? year : year - 1}-04-01`;
+}
+
+/**
+ * Same-FY pre-quarter advances for TOD Q2/Q3/Q4: when a Q2/Q3/Q4 Sales invoice
+ * draws against an advance/CN created in an earlier quarter of the SAME FY
+ * (e.g. an April/June Receipt #152 or CN #30 drawn by an August invoice), read
+ * lightweight settlement vouchers (Receipts, Credit Notes, Journals — no inventory)
+ * ONLY for the few customers that have unresolved advanceDraws.
+ */
+export async function readSameFyPriorAdvances({ command, scope, context, customers, readFrom, invoices, currentAllocations, makeScope, read = syncVouchers }) {
+  if (!DATE.test(String(scope?.dateFrom)) || !DATE.test(String(readFrom))) return { allocations: [], status: "none" };
+  const fyStart = indianFyStart(scope.dateFrom);
+  const dateTo = previousDayIso(readFrom);
+  if (dateTo < fyStart) return { allocations: [], status: "not_needed" };
+  const refKey = (customerId, ref) => `${customerId}|${String(ref ?? "").trim().toLowerCase()}`;
+  const knownAdvances = new Set(
+    (currentAllocations ?? [])
+      .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference)
+      .map((a) => refKey(a.customerId, a.billReference)),
+  );
+  const unmatchedCustomerIds = new Set();
+  for (const inv of invoices ?? []) {
+    for (const draw of inv.advanceDraws ?? []) {
+      if (draw.billReference && !knownAdvances.has(refKey(inv.customerId, draw.billReference))) {
+        unmatchedCustomerIds.add(inv.customerId);
+      }
+    }
+  }
+  if (!unmatchedCustomerIds.size) return { allocations: [], status: "not_needed" };
+  const neededCustomers = (customers ?? []).filter((c) => unmatchedCustomerIds.has(c.customerId));
+  if (!neededCustomers.length) return { allocations: [], status: "not_needed" };
+  const allocations = [];
+  let cursor = fyStart;
+  let chunks = 0;
+  let vouchersScanned = 0;
+  while (cursor && chunks < 12) {
+    await context.betweenWindows?.();
+    if (context.isCancelled?.()) throw new Error("This check was stopped.");
+    const result = await read({
+      ...command,
+      payload: {
+        ...command.payload,
+        syncRunId: command.payload?.voucherSyncRunId,
+        requestedScope: makeScope({ cursor, dateFrom: fyStart, dateTo, chunkDays: 92, settlementsOnly: true, customers: neededCustomers }),
+      },
+    }, context);
+    chunks += 1;
+    vouchersScanned += result.vouchers.length;
+    for (const voucher of result.vouchers) {
+      for (const allocation of settlementAllocations(voucher, neededCustomers, true)) {
+        if ((["advance", "new_ref"].includes(allocation.allocationType) || (allocation.allocationType === "agst_ref" && !allocation.isDebit)) && allocation.billReference) {
+          allocations.push(allocation);
+        }
+      }
+    }
+    cursor = result.cursorTo;
+  }
+  return { allocations, status: "read", dateFrom: fyStart, dateTo, chunks, vouchersScanned };
+}
+
 /**
  * Lightweight Credit-Note-only scan after a TOD quarter's paymentCheck.readTo:
  * Finance often books CD Credit Notes and quarterly TOD Credit Notes 2–12 months

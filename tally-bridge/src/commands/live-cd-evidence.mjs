@@ -4,7 +4,7 @@ import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
 
 import { syncVouchers } from "./sync-vouchers.mjs";
-import { readContinuationAllocations, readPriorContinuationAdvances } from "./continuation.mjs";
+import { readContinuationAllocations, readPostPeriodCreditNotes, readPriorContinuationAdvances } from "./continuation.mjs";
 import { readOpeningBalances } from "./opening-balances.mjs";
 import { sourceSalesLedgerName } from "./voucher-ledgers.mjs";
 import { CREDIT_NOTE_MATCHING_VERSION, allocationCustomer, creditNoteEvidence, creditNotePurpose, customerForVoucher, matchCreditNotes } from "./credit-note-matching.mjs";
@@ -174,12 +174,34 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
     cursor = result.cursorTo;
     persist(null);
   }
-  // Receipts for this year's invoices posted in the next year's company (see continuation.mjs).
+  // Receipts (and next-FY Credit Notes) for this year's invoices posted in the next year's company (see continuation.mjs).
   const continued = await readContinuationAllocations({
-    command, scope, context, customers: eligibleCustomers, includeJournals: perMt,
+    command, scope, context, customers: eligibleCustomers, includeJournals: perMt, includeCreditNotes: perMt,
     makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays }) => ({ ...scope, dateFrom, dateTo, customers: eligibleCustomers, cursor: at, chunkDays }),
   });
   allocations.push(...continued.allocations);
+  if (perMt) {
+    const seenNoteGuids = new Set(creditNotes.map((note) => note?.guid).filter(Boolean));
+    for (const note of continued.creditNotes ?? []) {
+      if (note?.guid && !seenNoteGuids.has(note.guid)) {
+        seenNoteGuids.add(note.guid);
+        creditNotes.push(note);
+      }
+    }
+    const postPeriodNotes = await readPostPeriodCreditNotes({
+      command, scope, context, readTo: scope.dateTo,
+      makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays, creditNotesOnly }) => ({
+        ...scope, dateFrom, dateTo, cursor: at, chunkDays, creditNotesOnly,
+        customerLedgerName: null, customers: scope.diagnosticTargeted ? eligibleCustomers : null,
+      }),
+    });
+    for (const note of postPeriodNotes.creditNotes) {
+      if (note?.guid && !seenNoteGuids.has(note.guid)) {
+        seenNoteGuids.add(note.guid);
+        creditNotes.push(note);
+      }
+    }
+  }
   // Prior-FY advances drawn by early-year (e.g. April) invoices in this company.
   const priorAdvances = await readPriorContinuationAdvances({
     command, scope, context, customers: eligibleCustomers, includeJournals: perMt,
@@ -215,7 +237,12 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
   }
   const unresolvedInvoices = new Set();
   const paymentsByInvoice = matchPayments(invoices, allocations, unresolvedInvoices);
-  const notesByInvoice = perMt ? matchCreditNotes(invoices, creditNotes, eligibleCustomers) : new Map();
+  const transferPayments = [];
+  const notesByInvoice = perMt ? matchCreditNotes(invoices, creditNotes, eligibleCustomers, { transferPayments, allocations }) : new Map();
+  for (const transfer of transferPayments) {
+    if (!paymentsByInvoice.has(transfer.invoiceGuid)) paymentsByInvoice.set(transfer.invoiceGuid, []);
+    paymentsByInvoice.get(transfer.invoiceGuid).push(transfer);
+  }
   const invoiceResults = invoices.map(({ advanceDraws: _draws, ...invoice }) => ({
     ...invoice,
     ...(unresolvedInvoices.has(invoice.tallyGuid) ? { paymentMatchNeedsReview: true } : {}),

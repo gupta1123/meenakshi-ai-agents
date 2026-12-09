@@ -5,7 +5,7 @@ import { requireRequestUser } from "@/lib/api/request-auth";
 import { loadLiveCdLocalBootstrap, type EvaluationRunRecord } from "@/lib/evaluation/evidence";
 import { isUuid } from "@/lib/security";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { continuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
+import { continuationWindow, creditNoteContinuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
 
 type RouteContext = { params: Promise<{ companyId: string }> };
 export function OPTIONS(request: Request) { return optionsWithCors(request); }
@@ -32,19 +32,21 @@ export async function GET(request: Request, context: RouteContext) {
       loadYearSuccessor(company, organization.id),
       loadYearPredecessor(company, organization.id),
     ]);
+    const today = new Date().toISOString().slice(0, 10);
     const withContinuation = (scope: Record<string, unknown>) => {
       const nextWindow = successor ? continuationWindow(successor, String(scope.dateTo ?? "")) : null;
       const priorWindow = predecessor && company.tally_books_from
         ? priorContinuationWindow(predecessor, company.tally_books_from, String(scope.dateFrom ?? ""))
         : null;
+      const cnNextWindow = successor ? creditNoteContinuationWindow(successor, today) : null;
       return {
         ...scope,
         ...(nextWindow ? { continuation: nextWindow } : {}),
         ...(priorWindow ? { priorContinuation: priorWindow } : {}),
+        ...(cnNextWindow ? { creditNoteContinuation: cnNextWindow } : {}),
       };
     };
     const url = new URL(request.url);
-    const today = new Date().toISOString().slice(0, 10);
     const requested = url.searchParams.get("evaluatedOn") ?? today;
     const evaluatedOn = process.env.NODE_ENV === "development" && /^\d{4}-\d{2}-\d{2}$/.test(requested) ? requested : today;
     // A rule chosen on the page (several may be active) uses the direct path;

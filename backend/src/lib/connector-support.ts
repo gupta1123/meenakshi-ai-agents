@@ -20,7 +20,7 @@ import { evaluateLocalTurnoverDiscount } from "@/lib/evaluation/support-tod.mjs"
 import { validateSupportEvidence } from "@/lib/connector-support-evidence";
 import { stopEvaluationRun } from "@/lib/evaluation/cancel-run";
 import { enrichTodVoucherScope, loadTodScopeContext } from "@/lib/evaluation/tod-bootstrap-enrichment";
-import { continuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
+import { continuationWindow, creditNoteContinuationWindow, loadYearPredecessor, loadYearSuccessor, priorContinuationWindow } from "@/lib/year-continuation";
 
 export class SupportError extends Error {
   constructor(
@@ -293,6 +293,7 @@ export async function prepareSupportRequest(
     const cdPrior = predecessor && companyMeta?.tally_books_from && scope.dateFrom
       ? priorContinuationWindow(predecessor, companyMeta.tally_books_from, scope.dateFrom)
       : null;
+    const cdCnNext = successor ? creditNoteContinuationWindow(successor, today) : null;
     bodies = [
       {
         ...bootstrap,
@@ -300,6 +301,7 @@ export async function prepareSupportRequest(
           ...scope,
           ...(cdCont ? { continuation: cdCont } : {}),
           ...(cdPrior ? { priorContinuation: cdPrior } : {}),
+          ...(cdCnNext ? { creditNoteContinuation: cdCnNext } : {}),
           customers: cs,
           diagnosticTargeted: partial,
           chunkDays: 7,

@@ -5,8 +5,8 @@ export const CREDIT_NOTE_MATCHING_VERSION = 2;
 export const normalized = (value) => String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
 const cashDiscount = /\bcash\s*discount\b|\bc\s*\.?\s*d\.?\b/i;
 const todDiscount = /\bturnover\s*discount\b|\btod\b/i;
-const otherDiscount = /\b(?:turnover|trade|quantity)\s*discount\b|\b(?:tod|rate\s*(?:diff(?:erence)?|adjustment)|price\s*(?:diff(?:erence)?|adjustment)|difference\s+size|size\s+diff(?:erence)?|shortage|damage|rebate)\b/i;
-const implicitCashDiscount = /\bdiscount\s*(?:allowed|issued)\b|\btwds\.?\s*discount\b/i;
+const otherDiscount = /\b(?:turnover|trade|quantity|quality)\s*discount\b|\b(?:tod|rate\s*(?:diff(?:erence|ernece|rence)?|adjustment)|price\s*(?:diff(?:erence|ernece|rence)?|adjustment)|difference\s+size|size\s+diff(?:erence|ernece|rence)?|shortage|damage|rebate)\b/i;
+const implicitCashDiscount = /\bdiscount\s*(?:al+owed|issued)\b|\btwds\.?\s*discount\b/i;
 const perTonneRateFormula = /\(\s*\d+(?:\.\d+)?\s*(?:[x×@])\s*\d+/i;
 const genericAdjustmentWord = /\badjustment\b/i;
 const MONTH_NUM = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
@@ -20,10 +20,10 @@ export function isTodCreditNote(note) {
   return todDiscount.test(words) && !cashDiscount.test(words);
 }
 
-/** Parse a quarter/month range like "Apr - Jun' 25", "July - Sep' 25", or "Jan'26 to Mar'26" from a TOD Credit Note narration. */
+/** Parse a quarter/month range like "Apr - Jun' 25", "July'-Sep' 25", "Oct-25 to Dec-25", or "Jan'26 to Mar'26" from a TOD Credit Note narration. */
 export function parseTodPeriod(narration) {
   const text = String(narration ?? "");
-  const match = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s*(?:['’]?\s*(\d{2,4}))?\s*(?:-|–|—|to)\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s*['’]?\s*(\d{2,4})\b/i.exec(text);
+  const match = /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s*(?:['’-]?\s*(\d{2,4})|['’])?\s*(?:-|–|—|\bto\b)\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s*['’-]?\s*(\d{2,4})\b/i.exec(text);
   if (!match) return null;
   const startMonth = MONTH_NUM[match[1].toLowerCase().slice(0, 3)];
   const endMonth = MONTH_NUM[match[3].toLowerCase().slice(0, 3)];
@@ -114,12 +114,31 @@ export function invoiceMatcher(invoices) {
 const normalizeSerial = (value) => String(value ?? "").trim().replace(/^0+(?=\d)/, "");
 
 // Tally users sometimes name full invoice numbers by just their serial after
-// "B.No." / "Bill No.". Read only the labelled list, never quantities or rates.
+// "B.No." / "Bill No.", including short hyphenated ranges like "254-256".
+// Read only the labelled list, never quantities, rates, or FY pairs like "25-26".
 export function narratedBillSerials(text) {
   const serials = new Set();
-  const lists = /\b(?:b(?:ill)?\.?\s*nos?\.?|invoices?(?:\s+nos?\.?)?|bills?)\s*[:#.-]?\s*(\d+(?![\w/-]|\.\d)(?:\s*(?:,|&|\band\b)\s*\d+(?![\w/-]|\.\d))*)/gi;
+  const item = "\\d+(?:\\s*-\\s*\\d+)?(?![\\w/-]|\\.\\d)";
+  const lists = new RegExp(`\\b(?:b(?:ill)?\\.?\\s*nos?\\.?|invoices?(?:\\s+nos?\\.?)?|bills?)\\s*[:#.-]?\\s*(${item}(?:\\s*(?:,|&|\\band\\b)\\s*${item})*)`, "gi");
   for (const list of String(text ?? "").matchAll(lists)) {
-    for (const number of list[1].match(/\d+/g)) serials.add(normalizeSerial(number));
+    for (const part of list[1].split(/\s*(?:,|&|\band\b)\s*/i)) {
+      const range = /^(\d+)\s*-\s*(\d+)$/.exec(part.trim());
+      if (range) {
+        const [, rawStart, rawEnd] = range;
+        const start = Number(rawStart);
+        const end = Number(rawEnd);
+        const looksLikeFy = rawStart.length === 2 && rawEnd.length === 2 && start >= 20 && start <= 35 && end === start + 1;
+        if (!looksLikeFy && start < end && end - start <= 25) {
+          for (let n = start; n <= end; n += 1) serials.add(normalizeSerial(String(n)));
+        } else {
+          serials.add(normalizeSerial(rawStart));
+          serials.add(normalizeSerial(rawEnd));
+        }
+      } else {
+        const digits = part.match(/\d+/);
+        if (digits) serials.add(normalizeSerial(digits[0]));
+      }
+    }
   }
   return serials;
 }
@@ -134,11 +153,22 @@ function invoiceMatchesNarration(invoice, narration, serials) {
 }
 
 /** Allocations establish amounts. Additional narrated invoices can require review. */
-export function matchCreditNotes(invoices, notes, customers) {
+export function matchCreditNotes(invoices, notes, customers, options = {}) {
   const matchInvoice = invoiceMatcher(invoices);
   const result = new Map(invoices.map((invoice) => [invoice.tallyGuid, []]));
   const byCustomer = new Map();
   for (const invoice of invoices) byCustomer.set(invoice.customerId, [...(byCustomer.get(invoice.customerId) ?? []), invoice]);
+  // Optional index of originating advance dates (for CNs that transfer a prior advance onto a bill).
+  const advanceDateByKey = new Map();
+  for (const alloc of options.allocations ?? []) {
+    if (["advance", "new_ref"].includes(alloc?.allocationType) && alloc.billReference && alloc.receiptDate) {
+      const key = `${alloc.customerId}|${normalized(alloc.billReference)}`;
+      if (!advanceDateByKey.has(key) || alloc.receiptDate < advanceDateByKey.get(key)) {
+        advanceDateByKey.set(key, alloc.receiptDate);
+      }
+    }
+  }
+  const transferPayments = Array.isArray(options.transferPayments) ? options.transferPayments : null;
   const seen = new Set();
   for (const note of notes) {
     if (!note.guid || seen.has(note.guid) || note.status !== "posted") continue;
@@ -150,6 +180,29 @@ export function matchCreditNotes(invoices, notes, customers) {
       matched.set(invoice.tallyGuid, { invoice, amount: new Decimal(current?.amount ?? 0).plus(amount).toFixed(), matchedBy, reviewReason: reviewReason || current?.reviewReason || null });
     };
     const allocations = (note.billAllocations ?? []).filter((allocation) => allocation.allocationType === "agst_ref");
+    const customerCredits = (note.sourcePayload?.ledgerEntries ?? []).reduce((sum, entry) => sum.plus(Decimal.max(new Decimal(entry.amount || 0), 0)), new Decimal(0));
+    const noteLimit = Decimal.max(new Decimal(note.grossAmount || 0).abs(), customerCredits);
+    let transferOutTotal = new Decimal(0);
+    let signedAllocTotal = new Decimal(0);
+    const negativeRefs = [];
+    for (const allocation of allocations) {
+      const amount = new Decimal(allocation.allocatedAmount || 0).abs();
+      const negative = String(allocation.sourcePayload?.rawAmount ?? "").startsWith("-");
+      if (negative) {
+        transferOutTotal = transferOutTotal.plus(amount);
+        signedAllocTotal = signedAllocTotal.minus(amount);
+        const owner = allocationCustomer(allocation, note, customers);
+        if (owner && allocation.billReference) negativeRefs.push({ customerId: owner.customerId, billReference: allocation.billReference, amount });
+      } else {
+        signedAllocTotal = signedAllocTotal.plus(amount);
+      }
+    }
+    // Accountants frequently use a Credit Note voucher to also transfer an earlier advance
+    // or excess bill credit (-X on an old ref, +(X+CN) on the target bill, net = CN total).
+    const hasReconciledTransfers = transferOutTotal.gt(0) && signedAllocTotal.lte(noteLimit.plus("0.01")) && signedAllocTotal.gte(0);
+    const noteNarration = note.narration ?? "";
+    const noteSerials = narratedBillSerials(noteNarration);
+    const positiveMatchedGuids = new Set();
     for (const allocation of allocations) {
       const customer = allocationCustomer(allocation, note, customers);
       const matches = matchInvoice(allocation, customer);
@@ -157,7 +210,50 @@ export function matchCreditNotes(invoices, notes, customers) {
       const negative = String(allocation.sourcePayload?.rawAmount ?? "").startsWith("-");
       for (const invoice of matches) {
         const early = note.voucherDate < invoice.voucherDate;
-        add(invoice, matches.length === 1 && !negative && !early ? amount : 0, allocation.targetVoucherGuid ? "invoice_guid" : "bill_reference", early ? "Credit Note is dated before the linked invoice; review the adjustment." : matches.length > 1 ? "Bill reference identifies more than one invoice." : negative ? "Credit Note reverses a customer credit; review its allocation." : null);
+        if (negative) {
+          // On a reconciled transfer CN (e.g. shifting prior credit out of an old bill),
+          // only flag the source bill if this is a Cash Discount CN that names it in narration.
+          if (hasReconciledTransfers && (purpose !== "cash_discount" || !invoiceMatchesNarration(invoice, noteNarration, noteSerials))) {
+            continue;
+          }
+          add(invoice, 0, allocation.targetVoucherGuid ? "invoice_guid" : "bill_reference", "Credit Note reverses a customer credit; review its allocation.");
+          continue;
+        }
+        if (matches.length === 1 && !early) positiveMatchedGuids.add(invoice.tallyGuid);
+        add(invoice, matches.length === 1 && !early ? amount : 0, allocation.targetVoucherGuid ? "invoice_guid" : "bill_reference", early ? "Credit Note is dated before the linked invoice; review the adjustment." : matches.length > 1 ? "Bill reference identifies more than one invoice." : null);
+      }
+    }
+    // Single-invoice reconciled transfer CN (e.g. CN ₹4,025 + ₹5,00,000 advance transfer = ₹5,04,025 on bill):
+    // cap the CN discount at noteLimit and emit the excess transfer as a payment settlement.
+    if (hasReconciledTransfers && positiveMatchedGuids.size === 1) {
+      const [onlyGuid] = positiveMatchedGuids;
+      const entry = matched.get(onlyGuid);
+      if (entry && new Decimal(entry.amount).gt(noteLimit.plus("0.01"))) {
+        const transferAmount = new Decimal(entry.amount).minus(noteLimit);
+        entry.amount = noteLimit.toFixed();
+        if (transferPayments && transferAmount.gt(0)) {
+          // Use originating advance date if every negative transfer ref resolves to a pre-invoice advance; else CN date.
+          const resolvedDates = negativeRefs
+            .map((ref) => advanceDateByKey.get(`${ref.customerId}|${normalized(ref.billReference)}`))
+            .filter(Boolean);
+          const allFromAdvances = negativeRefs.length > 0 && resolvedDates.length === negativeRefs.length
+            && resolvedDates.every((d) => d <= entry.invoice.voucherDate);
+          const transferDate = allFromAdvances ? resolvedDates.sort().at(-1) : note.voucherDate;
+          transferPayments.push({
+            invoiceGuid: onlyGuid,
+            customerId: entry.invoice.customerId,
+            allocationKey: `${note.guid}:cn-transfer:${onlyGuid}`,
+            receiptGuid: note.guid,
+            receiptNumber: note.voucherNumber || null,
+            receiptType: allFromAdvances ? "Advance Transfer" : "Credit Note Transfer",
+            receiptDate: transferDate,
+            billReference: entry.invoice.voucherNumber || null,
+            targetVoucherGuid: onlyGuid,
+            targetVoucherNumber: entry.invoice.voucherNumber || null,
+            allocationType: "agst_ref",
+            allocatedAmount: transferAmount.toFixed(),
+          });
+        }
       }
     }
     if (!allocations.length && purpose === "cash_discount") {
@@ -190,12 +286,11 @@ export function matchCreditNotes(invoices, notes, customers) {
       }
     }
     const total = [...matched.values()].reduce((sum, item) => sum.plus(item.amount), new Decimal(0));
-    const customerCredits = (note.sourcePayload?.ledgerEntries ?? []).reduce((sum, entry) => sum.plus(Decimal.max(new Decimal(entry.amount || 0), 0)), new Decimal(0));
-    const excessive = total.gt(Decimal.max(new Decimal(note.grossAmount || 0).abs(), customerCredits).plus("0.01"));
+    const excessive = !hasReconciledTransfers && total.gt(noteLimit.plus("0.01"));
     const allocationDetails = allocations.map(a => ({ bill: a.billReference || "", amount: String(a.sourcePayload?.rawAmount ?? a.allocatedAmount), target: a.targetVoucherGuid || "", ledger: a.ledgerName || "" }));
     const narration = note.narration || "";
     const evidenceKey = createHash("sha256").update(JSON.stringify([note.guid,note.voucherDate,note.voucherNumber,purpose,narration,allocationDetails,note.grossAmount])).digest("hex");
-    for (const { invoice, amount, matchedBy, reviewReason } of matched.values()) result.get(invoice.tallyGuid).push({ evidenceKey, narration, allocationDetails, tallyGuid: note.guid, voucherNumber: note.voucherNumber || null, voucherDate: note.voucherDate, amount: excessive ? "0" : amount, noteAmount: Decimal.max(new Decimal(note.grossAmount || 0).abs(), customerCredits).toFixed(), purpose, matchedBy, reviewReason: reviewReason || (excessive ? "Credit Note allocations exceed its total." : purpose === "unclear" ? "Check whether this Credit Note is Cash Discount or another adjustment." : purpose === "sales_return" ? "Sales return affects this invoice; review the eligible quantity before giving Cash Discount." : null) });
+    for (const { invoice, amount, matchedBy, reviewReason } of matched.values()) result.get(invoice.tallyGuid).push({ evidenceKey, narration, allocationDetails, tallyGuid: note.guid, voucherNumber: note.voucherNumber || null, voucherDate: note.voucherDate, amount: excessive ? "0" : amount, noteAmount: noteLimit.toFixed(), purpose, matchedBy, reviewReason: reviewReason || (excessive ? "Credit Note allocations exceed its total." : purpose === "unclear" ? "Check whether this Credit Note is Cash Discount or another adjustment." : purpose === "sales_return" ? "Sales return affects this invoice; review the eligible quantity before giving Cash Discount." : null) });
   }
   return result;
 }

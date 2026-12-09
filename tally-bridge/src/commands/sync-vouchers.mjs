@@ -104,16 +104,20 @@ function matchesScope(voucher, scope) {
   return true;
 }
 
-async function exportVoucherBatch({ config, activeCompany, chunk, ledgerNames, batchIndex, cashDiscountFastPath, cashDiscountPerMt, creditNotesOnly }) {
+async function exportVoucherBatch({ config, activeCompany, chunk, ledgerNames, batchIndex, cashDiscountFastPath, cashDiscountPerMt, creditNotesOnly, settlementsOnly }) {
   const ledgerEntryFilterName = "MeenakshiRequestedLedger";
   const voucherFilterName = "MeenakshiRequestedVoucher";
   const creditNoteFilterName = "MeenakshiCreditNoteOnly";
+  const settlementFilterName = "MeenakshiSettlementOnly";
   const targeted = ledgerNames.length > 0;
   const formulae = [];
   const filterNames = [];
   if (creditNotesOnly) {
     formulae.push({ name: creditNoteFilterName, formula: "$$IsCreditNote:$VoucherTypeName" });
     filterNames.push(creditNoteFilterName);
+  } else if (settlementsOnly) {
+    formulae.push({ name: settlementFilterName, formula: "$$IsReceipt:$VoucherTypeName OR $$IsCreditNote:$VoucherTypeName OR $$IsJournal:$VoucherTypeName" });
+    filterNames.push(settlementFilterName);
   }
   if (targeted) {
     formulae.push(
@@ -123,16 +127,16 @@ async function exportVoucherBatch({ config, activeCompany, chunk, ledgerNames, b
     filterNames.push(voucherFilterName);
   }
   const xml = buildCollectionExportXml({
-    collectionName: targeted ? `Meenakshi Vouchers ${batchIndex + 1}` : creditNotesOnly ? "Meenakshi Credit Notes" : "Meenakshi Vouchers",
+    collectionName: targeted ? `Meenakshi Vouchers ${batchIndex + 1}` : creditNotesOnly ? "Meenakshi Credit Notes" : settlementsOnly ? "Meenakshi Settlements" : "Meenakshi Vouchers",
     tallyType: "Voucher",
-    fetchFields: creditNotesOnly ? CASH_DISCOUNT_FETCH_FIELDS : cashDiscountPerMt ? CASH_DISCOUNT_PER_MT_FETCH_FIELDS : cashDiscountFastPath ? CASH_DISCOUNT_FETCH_FIELDS : VOUCHER_FETCH_FIELDS,
+    fetchFields: (creditNotesOnly || settlementsOnly) ? CASH_DISCOUNT_FETCH_FIELDS : cashDiscountPerMt ? CASH_DISCOUNT_PER_MT_FETCH_FIELDS : cashDiscountFastPath ? CASH_DISCOUNT_FETCH_FIELDS : VOUCHER_FETCH_FIELDS,
     companyName: activeCompany.name,
     dateFrom: chunk.scope.dateFrom,
     dateTo: chunk.scope.dateTo,
     formulae,
     filterNames,
   });
-  return postTallyXml(config.tallyUrl, xml, { timeoutMs: targeted ? 45_000 : 90_000, retries: 2, operation: creditNotesOnly ? "Export Meenakshi credit notes" : "Export Meenakshi vouchers" });
+  return postTallyXml(config.tallyUrl, xml, { timeoutMs: targeted ? 45_000 : 90_000, retries: 2, operation: creditNotesOnly ? "Export Meenakshi credit notes" : settlementsOnly ? "Export Meenakshi settlements" : "Export Meenakshi vouchers" });
 }
 
 export async function syncVouchers(command, { config, activeCompany, isCancelled }) {
@@ -141,13 +145,14 @@ export async function syncVouchers(command, { config, activeCompany, isCancelled
   const customerLedgerNames = uniqueCustomerLedgerNames(scope);
   const cashDiscountFastPath = usesPacedLiveRead(scope);
   const creditNotesOnly = scope.creditNotesOnly === true;
-  const cashDiscountPerMt = !creditNotesOnly && cashDiscountFastPath && (scope.purpose === "live_tod_evaluation" || scope.cdDiscountBasis === "amount_per_tonne");
-  const localLiveCalculation = cashDiscountFastPath || scope.purpose === "live_tod_evaluation" || creditNotesOnly;
+  const settlementsOnly = !creditNotesOnly && scope.settlementsOnly === true;
+  const cashDiscountPerMt = !creditNotesOnly && !settlementsOnly && cashDiscountFastPath && (scope.purpose === "live_tod_evaluation" || scope.cdDiscountBasis === "amount_per_tonne");
+  const localLiveCalculation = cashDiscountFastPath || scope.purpose === "live_tod_evaluation" || creditNotesOnly || settlementsOnly;
   if (!syncRunId && !localLiveCalculation) throw new Error("Voucher sync command did not contain syncRunId.");
   const targeted = customerLedgerNames.length > 0 && customerLedgerNames.length <= TARGETED_CUSTOMER_LIMIT;
   // Cash Discount matches customers in memory but reads the period in short
   // windows; the caller loops on cursorTo until the period is complete.
-  const maxChunkDays = creditNotesOnly
+  const maxChunkDays = (creditNotesOnly || settlementsOnly)
     ? (Number.isInteger(scope.chunkDays) && scope.chunkDays >= 1 && scope.chunkDays <= TARGETED_DAYS_PER_CHUNK ? scope.chunkDays : TARGETED_DAYS_PER_CHUNK)
     : cashDiscountFastPath
       ? (Number.isInteger(scope.chunkDays) && scope.chunkDays >= 1 && scope.chunkDays <= CASH_DISCOUNT_DAYS_PER_CHUNK ? scope.chunkDays : CASH_DISCOUNT_DAYS_PER_CHUNK)
@@ -157,7 +162,7 @@ export async function syncVouchers(command, { config, activeCompany, isCancelled
     await new Promise((resolve) => setTimeout(resolve, CASH_DISCOUNT_PAUSE_MS));
   }
   if(scope.diagnosticTargeted && (!customerLedgerNames.length || customerLedgerNames.length>TARGETED_CUSTOMER_LIMIT))throw new Error("Choose a smaller customer group (at most 250 ledgers) for a targeted calculation.");
-  const ledgerBatches = cashDiscountFastPath && !scope.diagnosticTargeted
+  const ledgerBatches = (cashDiscountFastPath && !scope.diagnosticTargeted && !settlementsOnly)
     ? [[]]
     : customerLedgerNames.length && customerLedgerNames.length <= TARGETED_CUSTOMER_LIMIT
     ? chunkValues(customerLedgerNames, CUSTOMER_BATCH_SIZE)
@@ -166,7 +171,7 @@ export async function syncVouchers(command, { config, activeCompany, isCancelled
   for (const [batchIndex, ledgerNames] of ledgerBatches.entries()) {
     if(batchIndex>0 && scope.diagnosticTargeted)await new Promise(resolve=>setTimeout(resolve,Math.max(1000,Math.min(10000,Number(scope.pauseMs)||2000))));
     if (isCancelled?.()) throw new Error("This Tally read was stopped.");
-    const resultXml = await exportVoucherBatch({ config, activeCompany, chunk, ledgerNames, batchIndex, cashDiscountFastPath, cashDiscountPerMt, creditNotesOnly });
+    const resultXml = await exportVoucherBatch({ config, activeCompany, chunk, ledgerNames, batchIndex, cashDiscountFastPath, cashDiscountPerMt, creditNotesOnly, settlementsOnly });
     if (isCancelled?.()) throw new Error("This Tally read was stopped.");
     recordRuntimeRead();
     for (const voucher of parseVouchers(resultXml)) {

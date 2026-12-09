@@ -4,7 +4,7 @@ import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
 
 import { syncVouchers } from "./sync-vouchers.mjs";
-import { readContinuationAllocations, readPostPeriodCreditNotes, readPriorContinuationAdvances } from "./continuation.mjs";
+import { readContinuationAllocations, readPostPeriodCreditNotes, readPriorContinuationAdvances, readSameFyPriorAdvances } from "./continuation.mjs";
 import { readOpeningBalances } from "./opening-balances.mjs";
 import { sourceSalesLedgerName } from "./voucher-ledgers.mjs";
 import { allocationCustomer, creditNoteEvidence, customerForVoucher, isTodCreditNote, matchCreditNotes, parseTodPeriod } from "./credit-note-matching.mjs";
@@ -88,8 +88,13 @@ function cdRateForCustomer(cdPaymentContext, aggregate) {
  */
 function checkPayments(pendingSales, allocations, paymentCheck, notes, customers, cdPaymentContext = null) {
   const invoices = pendingSales.map(({ voucher, aggregate }) => ({ tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber, voucherDate: voucher.voucherDate, customerId: aggregate.customerId, advanceDraws: advanceDraws(voucher, aggregate.customerId, customers), billReferences: (voucher.billAllocations ?? []).filter((allocation) => allocation.allocationType === "new_ref" && allocationCustomer(allocation, voucher, customers)?.customerId === aggregate.customerId).map((allocation) => allocation.billReference) }));
-  const notesByInvoice = matchCreditNotes(invoices, notes, customers);
+  const transferPayments = [];
+  const notesByInvoice = matchCreditNotes(invoices, notes, customers, { transferPayments, allocations });
   const paymentsByInvoice = matchPayments(invoices, allocations);
+  for (const transfer of transferPayments) {
+    if (!paymentsByInvoice.has(transfer.invoiceGuid)) paymentsByInvoice.set(transfer.invoiceGuid, []);
+    paymentsByInvoice.get(transfer.invoiceGuid).push(transfer);
+  }
   const checks = [];
   for (const entry of pendingSales) {
     const { voucher } = entry;
@@ -277,6 +282,16 @@ export async function fetchLiveTodEvidence(command, context) {
       tallyGuid: voucher.guid, customerId: aggregate.customerId,
       advanceDraws: advanceDraws(voucher, aggregate.customerId, requestedCustomers),
     }));
+    // Q2/Q3/Q4 invoices may draw against an advance/CN created in an earlier quarter of the SAME FY.
+    const sameFyAdvances = await readSameFyPriorAdvances({
+      command, scope, context, customers: requestedCustomers, readFrom,
+      invoices: pendingInvoices, currentAllocations: allocations,
+      makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays, settlementsOnly, customers: targetCustomers }) => ({
+        ...scope, dateFrom, dateTo, cursor: at, chunkDays, settlementsOnly,
+        customerLedgerName: null, customers: targetCustomers,
+      }),
+    });
+    allocations.push(...sameFyAdvances.allocations);
     const priorAdvances = await readPriorContinuationAdvances({
       command, scope, context, customers: requestedCustomers, includeJournals: true,
       invoices: pendingInvoices, currentAllocations: allocations,
