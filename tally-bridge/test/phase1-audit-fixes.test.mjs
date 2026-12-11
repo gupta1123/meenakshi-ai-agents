@@ -86,7 +86,7 @@ test("1A: Multi-bill New Ref CN ('Discount allowed' + B.No.5185, 5604) blocks do
     return evaluateCashDiscountSettlements(rule, "2026-10-10", ev.invoices, ev.customerCredits);
   });
   const row5185 = res.results.find((r) => r.invoiceNumber === "MUI/26-27/5185");
-  assert.equal(row5185.status, "credit_note_review");
+  assert.equal(row5185.status, "credited");
   assert.equal(row5185.creditNoteReferences[0].voucherNumber, "173");
   assert.equal(res.candidates.length, 0);
 });
@@ -108,7 +108,7 @@ test("1A: Leading-zero serial B.No.010 in multi-bill CN 4 holds MUI/25-26/0010 f
     return evaluateCashDiscountSettlements(rule, "2025-07-01", ev.invoices, ev.customerCredits);
   });
   const row0010 = res.results.find((r) => r.invoiceNumber === "MUI/25-26/0010");
-  assert.equal(row0010.status, "credit_note_review");
+  assert.equal(row0010.status, "credited");
   assert.equal(row0010.creditNoteReferences[0].voucherNumber, "4");
   assert.equal(res.candidates.length, 0);
 });

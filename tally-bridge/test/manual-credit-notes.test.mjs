@@ -351,3 +351,56 @@ test("a same-day New Ref receipt and a deadline receipt settle a multi-reference
   assert.equal(row.category, "full_payment");
   assert.equal(row.creditAmount, "3910.00");
 });
+
+// One note listing several bills, with Tally setting the whole amount against one of them.
+const listedBills = ["9089", "9346", "9347"].map((serial) => "MUI/25-26/" + serial);
+const listedVouchers = listedBills.flatMap((number, i) => [sale(number, "listed-" + i), receipt("95000", number)]);
+const combined = (amount, narration, allocated = [[listedBills[0], amount]]) => note({ amount, narration, entries: ledger(customer.ledgerName, amount, allocated) + ledger("Discount Allowed", "-" + amount) });
+
+for (const [label, amount, narration] of [
+  ["exactly", "15000", "Being discount issued agst. B.No.9089, 9346, 9347 (30.000 x 500/-)"],
+  ["within tonnage rounding", "14950", "Being discount issued agst. B.No.9089, 9346 & 9347 (29.900 x 500/-)"],
+  ["with a dot-separated list", "15000", "Being discount issued agst. B.No.9089, 9346.9347 (30.000 x 500/-)"],
+]) {
+  test(`a combined CD note credits every listed bill when the total adds up ${label}`, async () => {
+    const result = await check([...listedVouchers, combined(amount, narration)]);
+    assert.deepEqual(result.results.map((row) => row.status), ["credited", "credited", "credited"]);
+    assert.equal(result.results.reduce((sum, row) => sum + Number(row.alreadyCredited), 0), Number(amount));
+    assert.equal(result.candidates.length, 0);
+  });
+}
+
+test("a combined CD note without bill allocations credits every listed bill", async () => {
+  const result = await check([...listedVouchers, combined("15000", "Being Cash Discount allowed vide B.No.9089, 9346, 9347", [["", "15000", "On Account"]])]);
+  assert.deepEqual(result.results.map((row) => row.alreadyCredited), ["5000.00", "5000.00", "5000.00"]);
+  assert.deepEqual(result.results.map((row) => row.status), ["credited", "credited", "credited"]);
+});
+
+test("a combined CD note whose total does not add up stays in review", async () => {
+  const result = await check([...listedVouchers, combined("12000", "Being discount issued agst. B.No.9089, 9346, 9347 (24.000 x 500/-)")]);
+  assert.deepEqual(result.results.map((row) => row.status), ["credit_note_review", "credit_note_review", "credit_note_review"]);
+  assert.equal(result.candidates.length, 0);
+});
+
+test("two combined CD notes for the same bills are flagged, not accepted", async () => {
+  const text = "Being discount issued agst. B.No.9089, 9346, 9347 (30.000 x 500/-)";
+  const second = voucher({ guid: "note-2", type: "Credit Note", number: "CN2", amount: "15000", narration: text, entries: ledger(customer.ledgerName, "15000", [[listedBills[1], "15000"]]) + ledger("Discount Allowed", "-15000") });
+  const result = await check([...listedVouchers, combined("15000", text), second]);
+  assert.deepEqual(result.results.map((row) => row.status), ["credit_note_review", "credit_note_review", "credit_note_review"]);
+  assert.equal(result.candidates.length, 0);
+});
+
+const otherYear = (amount, narration) => note({ amount, narration, entries: ledger(customer.ledgerName, amount, [["", amount, "On Account"]]) + ledger("Discount Allowed", "-" + amount) });
+
+test("a CD note listing bills that are not in these books does not hold other invoices", async () => {
+  const result = await check([sale(), receipt(), otherYear("11150", "Being Discount allowed vide B.No.1296, 1787 & 2061 (22.300 x 500/-)")]);
+  assert.equal(result.results[0].status, "ready");
+  assert.deepEqual(result.results[0].creditNoteReferences, []);
+  assert.equal(result.candidates.length, 1);
+});
+
+test("a CD note listing an unknown bill still holds an invoice with the same discount", async () => {
+  const result = await check([sale(), receipt(), otherYear("5000", "Being Discount allowed vide B.No.1296 (10.000 x 500/-)")]);
+  assert.equal(result.results[0].status, "credit_note_review");
+  assert.equal(result.candidates.length, 0);
+});

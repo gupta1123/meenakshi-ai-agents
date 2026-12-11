@@ -25,6 +25,8 @@ Decimal.set({ precision: 40, rounding: Decimal.ROUND_HALF_UP, toExpNeg: -30, toE
 const TOLERANCE = new Decimal(1);
 // Client rule: a flat limit, whatever the bill size.
 const MAX_SHORT_FOR_REVIEW = new Decimal(10000);
+// Accountants round the tonnage on a note: allow this much per listed bill.
+const NOTE_ROUNDING_TONNES = new Decimal("0.05");
 
 function decimal(value) { return new Decimal(String(value ?? "0")); }
 function money(value) { return decimal(value).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2); }
@@ -83,12 +85,48 @@ function freeCredit(pool, date) {
 }
 
 /**
+ * One Credit Note often lists several bills ("B.No.9089, 9346 & 113") while
+ * Tally sets its amount against only one of them. When the discounts of the
+ * listed bills add up to the note total, each bill is credited with its share.
+ */
+function listedBillShares(rule, evaluatedOn, invoices) {
+  const notes = new Map();
+  for (const invoice of invoices) {
+    const segment = rule.segments?.[rule.customerSegments?.[invoice.customerId]];
+    if (!segment || invoice.missingUnits?.length) continue;
+    const rate = decimal(segment.amountPerTonne);
+    const discount = decimal(money(decimal(invoice.eligibleTonnes).mul(rate)));
+    if (discount.lte(0)) continue;
+    for (const note of invoice.creditNotes ?? []) {
+      if (!note.named || note.voucherDate > evaluatedOn) continue;
+      const entry = notes.get(note.tallyGuid) ?? { total: decimal(note.noteAmount).abs(), bills: [] };
+      entry.bills.push({ invoiceGuid: invoice.tallyGuid, discount, rounding: NOTE_ROUNDING_TONNES.mul(rate) });
+      notes.set(note.tallyGuid, entry);
+    }
+  }
+  const shares = new Map();
+  for (const [noteGuid, { total, bills }] of notes) {
+    const due = bills.reduce((sum, bill) => sum.plus(bill.discount), decimal(0));
+    const rounding = bills.reduce((sum, bill) => sum.plus(bill.rounding), decimal(0));
+    if (total.minus(due).abs().gt(rounding)) continue;
+    let left = total;
+    bills.forEach((bill, position) => {
+      const amount = position === bills.length - 1 ? left : decimal(money(total.mul(bill.discount).div(due)));
+      left = left.minus(amount);
+      shares.set(`${noteGuid}|${bill.invoiceGuid}`, { amount: money(amount), rounding: bill.rounding });
+    });
+  }
+  return shares;
+}
+
+/**
  * @param customerCredits [{ customerId, date, amount, source }] on-account credit (+) and debit (−) from Tally; optional
  */
 export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, customerCredits = []) {
   const results = [];
   const candidates = [];
   const pools = creditPools(customerCredits);
+  const shares = listedBillShares(rule, evaluatedOn, invoices);
   // Oldest invoice first, so credit goes to the earliest bill that needs it.
   const ordered = invoices.map((invoice, index) => ({ invoice, index }))
     .sort((left, right) => String(left.invoice.voucherDate).localeCompare(String(right.invoice.voucherDate)) || left.index - right.index);
@@ -111,7 +149,14 @@ export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, cus
       .sort((left, right) => left.receiptDate.localeCompare(right.receiptDate));
     const paidByPayments = payments.filter((payment) => payment.receiptDate <= deadline).reduce((total, payment) => total.plus(decimal(payment.allocatedAmount).abs()), decimal(0));
     const paidToDate = payments.filter((payment) => payment.receiptDate <= evaluatedOn).reduce((total, payment) => total.plus(decimal(payment.allocatedAmount).abs()), decimal(0));
-    const notes = (invoice.creditNotes ?? []).filter((note) => note.voucherDate <= evaluatedOn);
+    // A note listing other bills holds this invoice only if its amount could be
+    // this invoice's discount (a mistyped bill number).
+    const applicable = (invoice.creditNotes ?? []).filter((note) => !note.otherBills
+      || decimal(note.noteAmount).abs().minus(discount).abs().lte(Decimal.max(NOTE_ROUNDING_TONNES.mul(segment.amountPerTonne), TOLERANCE)));
+    const notes = applicable.filter((note) => note.voucherDate <= evaluatedOn).map((note) => {
+      const share = shares.get(`${note.tallyGuid}|${invoice.tallyGuid}`);
+      return share ? { ...note, amount: share.amount, reviewReason: null, rounding: share.rounding } : note;
+    });
     const cdNotes = notes.filter((note) => (!note.purpose || note.purpose === "cash_discount") && !note.reviewReason);
     const alreadyCredited = cdNotes.reduce((total, note) => total.plus(decimal(note.amount).abs()), decimal(0));
     const adjustments = notes.filter((note) => note.purpose === "adjustment" && !note.reviewReason);
@@ -153,7 +198,8 @@ export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, cus
       : category === "over_ninety_percent" ? Decimal.min(short, discount)
       : decimal(0);
     const gstLastDate = gstCreditNoteLastDate(invoice.voucherDate);
-    const mismatchedCredit = alreadyCredited.gt(0) && alreadyCredited.minus(discount).abs().gt(TOLERANCE);
+    const rounding = cdNotes.length && cdNotes.every((note) => note.rounding) ? cdNotes[0].rounding : TOLERANCE;
+    const mismatchedCredit = alreadyCredited.gt(0) && alreadyCredited.minus(discount).abs().gt(Decimal.max(rounding, TOLERANCE));
     const creditNoteReviewRequired = mismatchedCredit || notes.some((note) => note.reviewReason || ["unclear", "sales_return"].includes(note.purpose)) || (adjustments.length > 0 && invoiceAmountDue.lte(0));
     const credited = alreadyCredited.gt(0) && !creditNoteReviewRequired;
     const status = creditNoteReviewRequired ? "credit_note_review" : credited ? "credited"

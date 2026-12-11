@@ -118,9 +118,11 @@ const normalizeSerial = (value) => String(value ?? "").trim().replace(/^0+(?=\d)
 // Read only the labelled list, never quantities, rates, or FY pairs like "25-26".
 export function narratedBillSerials(text) {
   const serials = new Set();
+  // Bill lists are sometimes typed with dots ("3585.3787"); dates and tonnages are not.
+  const typed = String(text ?? "").replace(/(\d{3,5})\.(?=\d{3,5}(?!\d|\.\d|\s*(?:mt|[x×@*])))/gi, "$1, ");
   const item = "\\d+(?:\\s*-\\s*\\d+)?(?![\\w/-]|\\.\\d)";
   const lists = new RegExp(`\\b(?:b(?:ill)?\\.?\\s*nos?\\.?|invoices?(?:\\s+nos?\\.?)?|bills?)\\s*[:#.-]?\\s*(${item}(?:\\s*(?:,|&|\\band\\b)\\s*${item})*)`, "gi");
-  for (const list of String(text ?? "").matchAll(lists)) {
+  for (const list of typed.matchAll(lists)) {
     for (const part of list[1].split(/\s*(?:,|&|\band\b)\s*/i)) {
       const range = /^(\d+)\s*-\s*(\d+)$/.exec(part.trim());
       if (range) {
@@ -150,6 +152,22 @@ function invoiceMatchesNarration(invoice, narration, serials) {
     if (/^\d+$/.test(tail) && serials.has(normalizeSerial(tail))) return true;
     return !/^\d+$/.test(ref) && containsReference(narration, ref);
   });
+}
+
+const NARRATED_ONLY = "Cash Discount Credit Note names this invoice but allocates its amount to other bills. Review before issuing another credit.";
+const SEVERAL_NAMED = "Credit Note names more than one invoice without bill allocations.";
+const NO_CLEAR_LINK = "Cash Discount Credit Note has no clear invoice link.";
+
+/**
+ * The invoices a Cash Discount narration lists. The evaluator compares their
+ * combined discount with the note total; an ambiguous serial rules that out.
+ */
+function narratedInvoices(note, customers, byCustomer) {
+  const customer = customerForVoucher(note, customers);
+  const serials = narratedBillSerials(note.narration);
+  const named = (byCustomer.get(customer?.customerId) ?? []).filter((invoice) => invoice.voucherDate <= note.voucherDate && invoiceMatchesNarration(invoice, note.narration ?? "", serials));
+  const tails = named.map((invoice) => normalizeSerial(String(invoice.voucherNumber ?? invoice.tallyGuid).split("/").pop()));
+  return new Set(new Set(tails).size === tails.length ? named.map((invoice) => invoice.tallyGuid) : []);
 }
 
 /** Allocations establish amounts. Additional narrated invoices can require review. */
@@ -256,6 +274,9 @@ export function matchCreditNotes(invoices, notes, customers, options = {}) {
         }
       }
     }
+    // The note lists bill numbers and none is this customer's: usually last or
+    // next year's bills. The evaluator then holds only an invoice it could be.
+    let otherBills = false;
     if (!allocations.length && purpose === "cash_discount") {
       const customer = customerForVoucher(note, customers);
       const narration = note.narration ?? "";
@@ -266,7 +287,8 @@ export function matchCreditNotes(invoices, notes, customers, options = {}) {
         const entries = (note.sourcePayload?.ledgerEntries ?? []).filter((entry) => identity(entry.ledgerGuid, entry.ledgerName, customer));
         const amount = entries.length ? entries.reduce((total, entry) => total.plus(entry.amount || 0), new Decimal(0)) : new Decimal(note.grossAmount || 0).abs();
         add(matches[0], amount.gt(0) ? amount : 0, "narration", amount.gt(0) ? null : "Credit Note has no customer credit amount.");
-      } else for (const invoice of matches.length ? matches : possible) add(invoice, 0, "unresolved", matches.length ? "Credit Note names more than one invoice without bill allocations." : "Cash Discount Credit Note has no clear invoice link.");
+      } else for (const invoice of matches.length ? matches : possible) add(invoice, 0, "unresolved", matches.length ? SEVERAL_NAMED : NO_CLEAR_LINK);
+      otherBills = serials.size > 0 && !(byCustomer.get(customer?.customerId) ?? []).some((invoice) => invoiceMatchesNarration(invoice, narration, serials));
     }
     if (purpose === "cash_discount" && allocations.length) {
       const customer = customerForVoucher(note, customers);
@@ -281,7 +303,7 @@ export function matchCreditNotes(invoices, notes, customers, options = {}) {
           if (owned.some(a => a.targetVoucherGuid && refs.some(ref => normalized(ref) === normalized(a.billReference)))) continue;
           const named = refs.some(ref => serials.has(normalizeSerial(String(ref).split("/").pop())) ||
             (!/^\d+$/.test(ref) && containsReference(narration, ref)));
-          if (named) add(invoice, 0, "narration", "Cash Discount Credit Note names this invoice but allocates its amount to other bills. Review before issuing another credit.");
+          if (named) add(invoice, 0, "narration", NARRATED_ONLY);
         }
       }
     }
@@ -290,7 +312,8 @@ export function matchCreditNotes(invoices, notes, customers, options = {}) {
     const allocationDetails = allocations.map(a => ({ bill: a.billReference || "", amount: String(a.sourcePayload?.rawAmount ?? a.allocatedAmount), target: a.targetVoucherGuid || "", ledger: a.ledgerName || "" }));
     const narration = note.narration || "";
     const evidenceKey = createHash("sha256").update(JSON.stringify([note.guid,note.voucherDate,note.voucherNumber,purpose,narration,allocationDetails,note.grossAmount])).digest("hex");
-    for (const { invoice, amount, matchedBy, reviewReason } of matched.values()) result.get(invoice.tallyGuid).push({ evidenceKey, narration, allocationDetails, tallyGuid: note.guid, voucherNumber: note.voucherNumber || null, voucherDate: note.voucherDate, amount: excessive ? "0" : amount, noteAmount: noteLimit.toFixed(), purpose, matchedBy, reviewReason: reviewReason || (excessive ? "Credit Note allocations exceed its total." : purpose === "unclear" ? "Check whether this Credit Note is Cash Discount or another adjustment." : purpose === "sales_return" ? "Sales return affects this invoice; review the eligible quantity before giving Cash Discount." : null) });
+    const listed = purpose === "cash_discount" && !excessive ? narratedInvoices(note, customers, byCustomer) : new Set();
+    for (const { invoice, amount, matchedBy, reviewReason } of matched.values()) result.get(invoice.tallyGuid).push({ evidenceKey, narration, allocationDetails, tallyGuid: note.guid, voucherNumber: note.voucherNumber || null, voucherDate: note.voucherDate, amount: excessive ? "0" : amount, noteAmount: noteLimit.toFixed(), purpose, matchedBy, ...(listed.has(invoice.tallyGuid) && [null, NARRATED_ONLY, SEVERAL_NAMED].includes(reviewReason) ? { named: true } : {}), ...(otherBills && reviewReason === NO_CLEAR_LINK && !excessive ? { otherBills: true } : {}), reviewReason: reviewReason || (excessive ? "Credit Note allocations exceed its total." : purpose === "unclear" ? "Check whether this Credit Note is Cash Discount or another adjustment." : purpose === "sales_return" ? "Sales return affects this invoice; review the eligible quantity before giving Cash Discount." : null) });
   }
   return result;
 }

@@ -248,6 +248,11 @@ async function checkExistingCashDiscount(note, config) {
           a.allocationType === "new_ref" && a.ledgerName === customer.ledgerName).map(a => a.billReference) }));
     matches = matchCreditNotes([invoice, ...others], notes, [customer]).get(source.guid) ?? [];
   }
+  // Same rule as the calculation: a note listing other bills holds this invoice
+  // only if its amount could be this invoice's discount.
+  const discount = Number(note.cashDiscount?.discountAmount ?? note.amount);
+  const rounding = Math.max(1, 0.05 * Number(note.cashDiscount?.amountPerTonne ?? 0));
+  matches = matches.filter(m => !m.otherBills || Math.abs(Number(m.noteAmount) - discount) <= rounding);
   if (Array.isArray(note.reviewedCashDiscount)) {
     const approvals = note.reviewedCashDiscount;
     const live = matches.filter(m => m.purpose === "cash_discount" || m.reviewReason);
