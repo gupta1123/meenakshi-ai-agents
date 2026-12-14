@@ -29,10 +29,12 @@ export function settlementAllocations(voucher, customers, includeJournals) {
     const owner = allocationCustomer(allocation, voucher, customers);
     if (!owner) return [];
     const isDebit = String(allocation.sourcePayload?.rawAmount || "").trim().startsWith("-");
-    // Credit Notes only contribute positive New Ref / Advance balances that a later invoice
-    // explicitly draws against (Agst Ref Credit Notes are handled by matchCreditNotes).
+    // Credit Notes contribute positive New Ref / Advance balances that a later invoice
+    // draws against, and positive non-invoice Agst Ref lines that top up an existing
+    // advance ref (e.g. AKS Traders CN #38 Agst Ref "183"). Invoice-targeting Agst Ref
+    // Credit Notes are ignored in matchPayments() and handled by matchCreditNotes().
     if (isCreditNote) {
-      if (isDebit || !["advance", "new_ref"].includes(allocation.allocationType) || !allocation.billReference) return [];
+      if (isDebit || !["advance", "new_ref", "agst_ref"].includes(allocation.allocationType) || !allocation.billReference) return [];
     } else if (isDebit && (journal || allocation.allocationType !== "agst_ref")) {
       return [];
     }
@@ -42,6 +44,7 @@ export function settlementAllocations(voucher, customers, includeJournals) {
       receiptNumber: voucher.voucherNumber || null, receiptType: voucher.voucherTypeName || null, receiptDate: voucher.voucherDate,
       billReference: allocation.billReference || null, targetVoucherGuid: allocation.targetVoucherGuid || null,
       targetVoucherNumber: allocation.targetVoucherNumber || null, allocationType: allocation.allocationType, allocatedAmount: allocation.allocatedAmount,
+      ...(isCreditNote ? { isCreditNote: true } : {}),
       ...(isDebit ? { isDebit: true } : {}),
       ...(hasOffset ? { receiptBankAmount: new Decimal(voucher.grossAmount || 0).abs().toFixed(2), receiptCreditOffset: creditOffset.toFixed(2) } : {}) }];
   });
@@ -67,7 +70,15 @@ export function matchPayments(invoices, allocations, unresolvedInvoices = new Se
   for (const payment of allocations) {
     if (payment.allocationType === "agst_ref") {
       const matches = matchInvoice(payment, { customerId: payment.customerId });
-      if (matches.length === 1) {
+      if (payment.isCreditNote) {
+        // Only non-invoice Agst Ref Credit Notes top up an advance ref; invoice-linked
+        // Credit Notes are matched separately by matchCreditNotes().
+        if (matches.length === 0 && !payment.isDebit && payment.billReference) {
+          const key = refKey(payment.customerId, payment.billReference);
+          if (!advanceTopUps.has(key)) advanceTopUps.set(key, []);
+          advanceTopUps.get(key).push(payment);
+        }
+      } else if (matches.length === 1) {
         append(matches[0], payment);
       } else if (matches.length === 0 && !payment.isDebit && payment.billReference) {
         // Positive Agst Ref against a non-invoice ref (e.g., topping up an existing Advance ref
@@ -101,55 +112,95 @@ export function matchPayments(invoices, allocations, unresolvedInvoices = new Se
       advance.draws.push({ invoice, draw });
     }
   }
-  const emitLegs = (invoice, draw, legs, neededAmount) => {
-    let remaining = new Decimal(neededAmount);
-    for (let i = 0; i < legs.length && remaining.gt(0); i += 1) {
-      const leg = legs[i];
-      const take = Decimal.min(remaining, new Decimal(leg.allocatedAmount || 0).abs());
-      if (take.lte(0)) continue;
-      append(invoice, {
-        ...leg,
-        allocationKey: i === 0 ? draw.allocationKey : `${draw.allocationKey}:topup:${i}`,
-        allocatedAmount: take.toFixed(),
-        allocationType: "agst_ref",
-        targetVoucherGuid: invoice.tallyGuid,
-      });
-      remaining = remaining.minus(take);
+  // Allocate a chronological list of funding legs FIFO across one or more draws.
+  const allocateFifo = (draws, legs) => {
+    const queue = legs.map((leg) => ({ leg, left: new Decimal(leg.allocatedAmount || 0).abs() }));
+    let legIdx = 0;
+    for (const { invoice, draw } of draws) {
+      let remaining = new Decimal(draw.allocatedAmount || 0).abs();
+      let partIdx = 0;
+      while (remaining.gt(0) && legIdx < queue.length) {
+        const current = queue[legIdx];
+        if (current.left.lte(0)) { legIdx += 1; continue; }
+        const take = Decimal.min(remaining, current.left);
+        append(invoice, {
+          ...current.leg,
+          allocationKey: partIdx === 0 ? draw.allocationKey : `${draw.allocationKey}:topup:${partIdx}`,
+          allocatedAmount: take.toFixed(),
+          allocationType: "agst_ref",
+          targetVoucherGuid: invoice.tallyGuid,
+        });
+        current.left = current.left.minus(take);
+        remaining = remaining.minus(take);
+        partIdx += 1;
+        if (current.left.lte(0)) legIdx += 1;
+      }
     }
   };
   for (const advance of advances.values()) {
     if (!advance) continue;
+    const orderedDraws = [...advance.draws].sort((a, b) => a.invoice.voucherDate.localeCompare(b.invoice.voucherDate));
     if (advance.total.gt(advance.payment.allocatedAmount)) {
-      if (advance.draws.length !== 1) {
-        for (const { invoice } of advance.draws) unresolvedInvoices.add(invoice.tallyGuid);
+      // Check if this advance ref was opened under one invoice's own voucher number
+      // (e.g. Phoenix & Co Receipt #731 New Ref "MUI/25-26/4591" ₹18L). That invoice
+      // always receives its own originating receipt; if later bills also reuse that
+      // reference, match any excess post-settlement Agst Ref receipts on that ref FIFO.
+      const ownMatches = matchInvoice(advance.payment, { customerId: advance.payment.customerId });
+      const ownInvoice = ownMatches.length === 1
+        && advance.payment.billReference.trim().toLowerCase() === ownMatches[0].voucherNumber?.trim().toLowerCase()
+        ? ownMatches[0] : null;
+      const ownDraw = ownInvoice ? orderedDraws.find((d) => d.invoice === ownInvoice) : null;
+      if (ownDraw) {
+        const ownTake = Decimal.min(new Decimal(ownDraw.draw.allocatedAmount || 0).abs(), new Decimal(advance.payment.allocatedAmount || 0).abs());
+        append(ownInvoice, {
+          ...advance.payment,
+          allocationKey: ownDraw.draw.allocationKey,
+          allocatedAmount: ownTake.toFixed(),
+          allocationType: "agst_ref",
+          targetVoucherGuid: ownInvoice.tallyGuid,
+        });
+        const otherDraws = orderedDraws.filter((d) => d !== ownDraw);
+        if (otherDraws.length > 0) {
+          const otherTotal = otherDraws.reduce((sum, d) => sum.plus(new Decimal(d.draw.allocatedAmount || 0).abs()), new Decimal(0));
+          const ownPayments = (payments.get(ownInvoice.tallyGuid) ?? []).slice();
+          const directReceipts = ownPayments
+            .filter((p) => p.receiptGuid !== advance.payment.receiptGuid && !p.isDebit)
+            .sort((a, b) => a.receiptDate.localeCompare(b.receiptDate));
+          let running = ownTake;
+          const reusedReceipts = [];
+          for (const rec of directReceipts) {
+            const amt = new Decimal(rec.allocatedAmount || 0).abs();
+            if (running.plus(amt).gt(new Decimal(ownDraw.draw.allocatedAmount || 0).abs().plus("0.01"))) {
+              reusedReceipts.push(rec);
+            } else {
+              running = running.plus(amt);
+            }
+          }
+          const reusedTotal = reusedReceipts.reduce((sum, r) => sum.plus(new Decimal(r.allocatedAmount || 0).abs()), new Decimal(0));
+          if (reusedTotal.gt(0) && reusedTotal.minus(otherTotal).abs().lte("1")) {
+            const reusedSet = new Set(reusedReceipts);
+            payments.set(ownInvoice.tallyGuid, ownPayments.filter((p) => !reusedSet.has(p)));
+            allocateFifo(otherDraws, reusedReceipts);
+          } else {
+            for (const { invoice } of otherDraws) unresolvedInvoices.add(invoice.tallyGuid);
+          }
+        }
         continue;
       }
-      const { invoice, draw } = advance.draws[0];
-      // Check whether additional receipts topped up this advance ref (on or before invoiceDate)
-      // or cleared a slight overdraw after invoiceDate (e.g. Receipt #244 ₹3,40,000 + Receipt #577 ₹521).
+      // General bill-reference credit pool: combine originating advance + all non-invoice
+      // Agst Ref top-ups (Receipts & Credit Notes like AKS CN #38) chronologically FIFO.
       const topUps = (advanceTopUps.get(advance.key) ?? []).filter((t) => t.receiptGuid !== advance.payment.receiptGuid);
-      const preLegs = [advance.payment, ...topUps.filter((t) => t.receiptDate <= invoice.voucherDate)]
-        .sort((a, b) => a.receiptDate.localeCompare(b.receiptDate));
-      const postLegs = topUps.filter((t) => t.receiptDate > invoice.voucherDate)
-        .sort((a, b) => a.receiptDate.localeCompare(b.receiptDate));
-      const preTotal = preLegs.reduce((sum, leg) => sum.plus(new Decimal(leg.allocatedAmount || 0).abs()), new Decimal(0));
-      if (preTotal.gte(advance.total)) {
-        emitLegs(invoice, draw, preLegs, advance.total);
+      const allLegs = [advance.payment, ...topUps].sort((a, b) => a.receiptDate.localeCompare(b.receiptDate));
+      const poolTotal = allLegs.reduce((sum, leg) => sum.plus(new Decimal(leg.allocatedAmount || 0).abs()), new Decimal(0));
+      if (poolTotal.gte(advance.total)) {
+        allocateFifo(orderedDraws, allLegs);
         continue;
       }
-      const postTotal = postLegs.reduce((sum, leg) => sum.plus(new Decimal(leg.allocatedAmount || 0).abs()), new Decimal(0));
-      if (postTotal.gt(0) && preTotal.plus(postTotal).gte(advance.total)) {
-        emitLegs(invoice, draw, [...preLegs, ...postLegs], advance.total);
+      if (orderedDraws.length !== 1) {
+        for (const { invoice } of orderedDraws) unresolvedInvoices.add(invoice.tallyGuid);
         continue;
       }
-      // A receipt opened under the invoice's own number is evidence of the
-      // amount actually received, even when the sale uses several references.
-      const matches = matchInvoice(advance.payment, { customerId: invoice.customerId });
-      if (matches.length === 1 && matches[0] === invoice &&
-          advance.payment.billReference.trim().toLowerCase() === invoice.voucherNumber?.trim().toLowerCase()) {
-        append(invoice, { ...advance.payment, allocationType: "agst_ref", targetVoucherGuid: invoice.tallyGuid });
-        continue;
-      }
+      const { invoice, draw } = orderedDraws[0];
       if (invoice.advanceDraws.length !== 1 || advance.payment.targetVoucherGuid && advance.payment.targetVoucherGuid !== invoice.tallyGuid) {
         unresolvedInvoices.add(invoice.tallyGuid);
         continue;
@@ -168,7 +219,7 @@ export function matchPayments(invoices, allocations, unresolvedInvoices = new Se
         allocationType: "agst_ref", targetVoucherGuid: invoice.tallyGuid });
       continue;
     }
-    for (const { invoice, draw } of advance.draws) {
+    for (const { invoice, draw } of orderedDraws) {
       append(invoice, { ...advance.payment, allocationKey: draw.allocationKey, allocatedAmount: draw.allocatedAmount,
         allocationType: "agst_ref", targetVoucherGuid: invoice.tallyGuid });
     }

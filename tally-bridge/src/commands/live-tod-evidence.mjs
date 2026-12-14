@@ -103,7 +103,26 @@ function checkPayments(pendingSales, allocations, paymentCheck, notes, customers
       .sort((left, right) => left.receiptDate.localeCompare(right.receiptDate));
     // A discounted payment plus its Cash Discount Credit Note settles the
     // invoice (docs/CD_LOGIC.md §8): the Credit Note reduces what must be paid.
-    const creditNotes = (notesByInvoice.get(voucher.guid) ?? []).filter((note) => note.purpose !== "sales_return" && new Decimal(note.amount).gt(0));
+    // Share the same multi-bill CD Credit Note contract as CD (0.7.13+): when a
+    // Cash Discount CN explicitly names this invoice (`note.named`), apply at least
+    // this bill's expected per-MT CD share (capped at the CN total) even if Tally
+    // allocated the voucher amount onto another bill or in an adjacent quarter/FY.
+    const cdRate = cdRateForCustomer(cdPaymentContext, entry.aggregate);
+    const expectedBillCd = cdRate && Number(cdRate.amountPerTonne) > 0 && entry.voucherTonnes.gt(0)
+      ? entry.voucherTonnes.mul(new Decimal(String(cdRate.amountPerTonne))).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
+      : new Decimal(0);
+    const creditNotes = (notesByInvoice.get(voucher.guid) ?? [])
+      .filter((note) => note.purpose !== "sales_return")
+      .map((note) => {
+        if (note.purpose === "cash_discount" && note.named && expectedBillCd.gt(0)) {
+          const direct = new Decimal(note.amount || 0).abs();
+          const cap = new Decimal(note.noteAmount ?? note.amount ?? 0).abs();
+          const share = cap.gt(0) ? Decimal.min(cap, Decimal.max(direct, expectedBillCd)) : Decimal.max(direct, expectedBillCd);
+          if (share.gt(direct)) return { ...note, amount: share.toFixed() };
+        }
+        return note;
+      })
+      .filter((note) => new Decimal(note.amount).gt(0));
     const { nominalDueDate, dueDate, shiftedFor } = todPaymentDueDate(voucher.voucherDate, paymentCheck);
     // Cash Discount CNs and earlier-period TOD CNs represent already-earned discounts
     // even when Finance posts the Credit Note voucher months later; other adjustments

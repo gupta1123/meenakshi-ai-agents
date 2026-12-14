@@ -99,24 +99,34 @@ function listedBillShares(rule, evaluatedOn, invoices) {
     if (discount.lte(0)) continue;
     for (const note of invoice.creditNotes ?? []) {
       if (!note.named || note.voucherDate > evaluatedOn) continue;
-      const entry = notes.get(note.tallyGuid) ?? { total: decimal(note.noteAmount).abs(), bills: [] };
+      const entry = notes.get(note.tallyGuid) ?? { total: decimal(note.noteAmount).abs(), crossFyNamed: Boolean(note.crossFyNamed), bills: [] };
+      if (note.crossFyNamed) entry.crossFyNamed = true;
       entry.bills.push({ invoiceGuid: invoice.tallyGuid, discount, rounding: NOTE_ROUNDING_TONNES.mul(rate) });
       notes.set(note.tallyGuid, entry);
     }
   }
   const shares = new Map();
-  for (const [noteGuid, { total, bills }] of notes) {
+  const fullyAccountedNotes = new Set();
+  for (const [noteGuid, { total, crossFyNamed, bills }] of notes) {
     const due = bills.reduce((sum, bill) => sum.plus(bill.discount), decimal(0));
     const rounding = bills.reduce((sum, bill) => sum.plus(bill.rounding), decimal(0));
-    if (total.minus(due).abs().gt(rounding)) continue;
-    let left = total;
-    bills.forEach((bill, position) => {
-      const amount = position === bills.length - 1 ? left : decimal(money(total.mul(bill.discount).div(due)));
-      left = left.minus(amount);
-      shares.set(`${noteGuid}|${bill.invoiceGuid}`, { amount: money(amount), rounding: bill.rounding });
-    });
+    if (total.minus(due).abs().lte(rounding)) {
+      fullyAccountedNotes.add(noteGuid);
+      let left = total;
+      bills.forEach((bill, position) => {
+        const amount = position === bills.length - 1 ? left : decimal(money(total.mul(bill.discount).div(due)));
+        left = left.minus(amount);
+        shares.set(`${noteGuid}|${bill.invoiceGuid}`, { amount: money(amount), rounding: bill.rounding });
+      });
+    } else if (crossFyNamed && due.gt(0) && due.lt(total.minus(rounding))) {
+      // Cross-FY multi-bill CD CN (e.g. March 25-26 + April 26-27 bills on one note):
+      // the note's narration formula already matched its total; credit each listed bill in this FY with its exact discount.
+      for (const bill of bills) {
+        shares.set(`${noteGuid}|${bill.invoiceGuid}`, { amount: money(bill.discount), rounding: bill.rounding });
+      }
+    }
   }
-  return shares;
+  return { shares, fullyAccountedNotes };
 }
 
 /**
@@ -126,7 +136,7 @@ export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, cus
   const results = [];
   const candidates = [];
   const pools = creditPools(customerCredits);
-  const shares = listedBillShares(rule, evaluatedOn, invoices);
+  const { shares, fullyAccountedNotes } = listedBillShares(rule, evaluatedOn, invoices);
   // Oldest invoice first, so credit goes to the earliest bill that needs it.
   const ordered = invoices.map((invoice, index) => ({ invoice, index }))
     .sort((left, right) => String(left.invoice.voucherDate).localeCompare(String(right.invoice.voucherDate)) || left.index - right.index);
@@ -150,10 +160,29 @@ export function evaluateCashDiscountSettlements(rule, evaluatedOn, invoices, cus
     const paidByPayments = payments.filter((payment) => payment.receiptDate <= deadline).reduce((total, payment) => total.plus(decimal(payment.allocatedAmount).abs()), decimal(0));
     const paidToDate = payments.filter((payment) => payment.receiptDate <= evaluatedOn).reduce((total, payment) => total.plus(decimal(payment.allocatedAmount).abs()), decimal(0));
     // A note listing other bills holds this invoice only if its amount could be
-    // this invoice's discount (a mistyped bill number).
-    const applicable = (invoice.creditNotes ?? []).filter((note) => !note.otherBills
-      || decimal(note.noteAmount).abs().minus(discount).abs().lte(Decimal.max(NOTE_ROUNDING_TONNES.mul(segment.amountPerTonne), TOLERANCE)));
-    const notes = applicable.filter((note) => note.voucherDate <= evaluatedOn).map((note) => {
+    // this invoice's discount (a mistyped bill number) AND this invoice is not
+    // already covered by its own direct Cash Discount Credit Note.
+    const rawInWindow = (invoice.creditNotes ?? []).filter((note) => note.voucherDate <= evaluatedOn);
+    const hasDirectCdNote = rawInWindow.some((note) => {
+      if (note.otherBills || (note.purpose && note.purpose !== "cash_discount")) return false;
+      const share = shares.get(`${note.tallyGuid}|${invoice.tallyGuid}`);
+      if (share) return true;
+      return !note.reviewReason && decimal(note.amount).abs().gt(0) && !fullyAccountedNotes.has(note.tallyGuid);
+    });
+    const applicable = rawInWindow.filter((note) => {
+      if (note.otherBills) {
+        if (hasDirectCdNote) return false;
+        return decimal(note.noteAmount).abs().minus(discount).abs().lte(Decimal.max(NOTE_ROUNDING_TONNES.mul(segment.amountPerTonne), TOLERANCE));
+      }
+      // If a multi-bill CD CN is 100% accounted for by its named bills, do not
+      // double-count its Tally Agst Ref against an unrelated bill that already
+      // has its own Cash Discount Credit Note (e.g. Sri Muthammal CN #209 on 4701/5378).
+      if (hasDirectCdNote && !note.named && (!note.purpose || note.purpose === "cash_discount") && fullyAccountedNotes.has(note.tallyGuid)) {
+        return false;
+      }
+      return true;
+    });
+    const notes = applicable.map((note) => {
       const share = shares.get(`${note.tallyGuid}|${invoice.tallyGuid}`);
       return share ? { ...note, amount: share.amount, reviewReason: null, rounding: share.rounding } : note;
     });
