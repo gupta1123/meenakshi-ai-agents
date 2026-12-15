@@ -1,4 +1,4 @@
-import { advanceDraws, matchPayments, paymentWindowStart, settlementAllocations } from "./payment-matching.mjs";
+import { advanceDraws, matchPayments, paymentWindowStart, salesOnAccountDebit, settlementAllocations } from "./payment-matching.mjs";
 import { createHash } from "node:crypto";
 import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
@@ -135,7 +135,7 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
         // A per-MT rule pays only on eligible product tonnes: an invoice with no
         // eligible line (and no unit problem to report) can never earn it.
         if (perMt && eligibleTonnes.lte(0) && missingUnits.size === 0) continue;
-        invoices.push({ customerId: customer.customerId, customerLedgerName: customer.ledgerName, sourceSalesLedgerName: sourceSalesLedgerName(voucher), tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber || null, billReferences, advanceDraws: advanceDraws(voucher, customer.customerId, eligibleCustomers), voucherDate: voucher.voucherDate, grossAmount: grossAmount.toFixed(), eligibleValue: grossAmount.toFixed(), narration: voucher.narration || "", inventoryLineCount: 0, ...(perMt ? { eligibleTonnes: eligibleTonnes.toFixed(), missingUnits: [...missingUnits].sort(), productLines } : {}) });
+        invoices.push({ customerId: customer.customerId, customerLedgerName: customer.ledgerName, sourceSalesLedgerName: sourceSalesLedgerName(voucher), tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber || null, billReferences, advanceDraws: advanceDraws(voucher, customer.customerId, eligibleCustomers), onAccountDebit: salesOnAccountDebit(voucher, customer.customerId, eligibleCustomers), voucherDate: voucher.voucherDate, grossAmount: grossAmount.toFixed(), eligibleValue: grossAmount.toFixed(), narration: voucher.narration || "", inventoryLineCount: 0, ...(perMt ? { eligibleTonnes: eligibleTonnes.toFixed(), missingUnits: [...missingUnits].sort(), productLines } : {}) });
         if (invoices.length > MAX_INVOICES) throw new Error("The Cash Discount calculation found too many Sales invoices. Set an earlier end date on the Cash Discount rule, or start it later.");
       }
       // Tally can carry an against-reference settlement in either a Receipt

@@ -1,4 +1,4 @@
-import { advanceDraws, matchPayments, paymentWindowStart, settlementAllocations } from "./payment-matching.mjs";
+import { advanceDraws, matchPayments, paymentWindowStart, salesOnAccountDebit, settlementAllocations } from "./payment-matching.mjs";
 import { createHash } from "node:crypto";
 import Decimal from "decimal.js";
 import {BRIDGE_VERSION} from "../version.mjs";
@@ -87,7 +87,7 @@ function cdRateForCustomer(cdPaymentContext, aggregate) {
  * that earned Cash Discount also counts toward TOD settlement even before Finance posts the CD Credit Note.
  */
 function checkPayments(pendingSales, allocations, paymentCheck, notes, customers, cdPaymentContext = null) {
-  const invoices = pendingSales.map(({ voucher, aggregate }) => ({ tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber, voucherDate: voucher.voucherDate, customerId: aggregate.customerId, advanceDraws: advanceDraws(voucher, aggregate.customerId, customers), billReferences: (voucher.billAllocations ?? []).filter((allocation) => allocation.allocationType === "new_ref" && allocationCustomer(allocation, voucher, customers)?.customerId === aggregate.customerId).map((allocation) => allocation.billReference) }));
+  const invoices = pendingSales.map(({ voucher, aggregate }) => ({ tallyGuid: voucher.guid, voucherNumber: voucher.voucherNumber, voucherDate: voucher.voucherDate, customerId: aggregate.customerId, advanceDraws: advanceDraws(voucher, aggregate.customerId, customers), onAccountDebit: salesOnAccountDebit(voucher, aggregate.customerId, customers), billReferences: (voucher.billAllocations ?? []).filter((allocation) => allocation.allocationType === "new_ref" && allocationCustomer(allocation, voucher, customers)?.customerId === aggregate.customerId).map((allocation) => allocation.billReference) }));
   const transferPayments = [];
   const notesByInvoice = matchCreditNotes(invoices, notes, customers, { transferPayments, allocations });
   const paymentsByInvoice = matchPayments(invoices, allocations);
