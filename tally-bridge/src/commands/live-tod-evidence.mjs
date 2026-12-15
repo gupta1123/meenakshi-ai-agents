@@ -298,7 +298,7 @@ export async function fetchLiveTodEvidence(command, context) {
       }
     }
     const pendingInvoices = pendingSales.map(({ voucher, aggregate }) => ({
-      tallyGuid: voucher.guid, customerId: aggregate.customerId,
+      tallyGuid: voucher.guid, customerId: aggregate.customerId, voucherDate: voucher.voucherDate,
       advanceDraws: advanceDraws(voucher, aggregate.customerId, requestedCustomers),
     }));
     // Q2/Q3/Q4 invoices may draw against an advance/CN created in an earlier quarter of the SAME FY.
@@ -311,36 +311,50 @@ export async function fetchLiveTodEvidence(command, context) {
       }),
     });
     allocations.push(...sameFyAdvances.allocations);
+    // Check Opening Bill Allocations BEFORE prior-FY voucher continuation: Tally's Opening
+    // Bills hold the exact net carried-forward advance balance (including prior-FY Agst Ref
+    // top-ups such as Shri Hari Traders ref "360" ₹25,316 + ₹4,82,436 = ₹5,07,752).
+    // Only an advance dated on or before the invoice date can satisfy a draw.
+    const earliestAdvanceDate = new Map();
+    for (const a of allocations) {
+      if (!["advance", "new_ref"].includes(a.allocationType) || !a.billReference) continue;
+      const key = `${a.customerId}|${normalized(a.billReference)}`;
+      const prev = earliestAdvanceDate.get(key);
+      if (!prev || a.receiptDate < prev) earliestAdvanceDate.set(key, a.receiptDate);
+    }
+    const unmatchedCustomerIds = new Set();
+    for (const inv of pendingInvoices) {
+      for (const draw of inv.advanceDraws) {
+        if (!draw.billReference) continue;
+        const earliest = earliestAdvanceDate.get(`${inv.customerId}|${normalized(draw.billReference)}`);
+        if (!earliest || earliest > inv.voucherDate) unmatchedCustomerIds.add(inv.customerId);
+      }
+    }
+    const openingDate = context.activeCompany?.booksFrom || scope.dateFrom;
+    if (unmatchedCustomerIds.size > 0) {
+      const neededCustomers = requestedCustomers.filter((c) => unmatchedCustomerIds.has(c.customerId));
+      const { openingAdvanceAllocations } = await readOpeningBalances(neededCustomers, context, openingDate);
+      for (const openingAdv of openingAdvanceAllocations) {
+        const key = `${openingAdv.customerId}|${normalized(openingAdv.billReference)}`;
+        const earliest = earliestAdvanceDate.get(key);
+        if (!earliest || earliest > openingDate) {
+          allocations.push(openingAdv);
+          earliestAdvanceDate.set(key, openingAdv.receiptDate);
+        }
+      }
+    }
+    // Fallback: read prior-FY vouchers only for any advance draw still missing on or before its invoice date.
     const priorAdvances = await readPriorContinuationAdvances({
       command, scope, context, customers: requestedCustomers, includeJournals: true,
       invoices: pendingInvoices, currentAllocations: allocations,
       makeScope: ({ cursor: at, dateFrom, dateTo }) => ({ ...scope, dateFrom, customerLedgerName: null, customers: scope.diagnosticTargeted ? requestedCustomers : null, dateTo, cursor: at }),
     });
-    allocations.push(...priorAdvances.allocations);
-    // If any invoice still draws an advance reference not found in this FY or the 60-day prior tail
-    // (e.g., an older prior-FY advance carried into Opening Bill Allocations), read Opening Bills
-    // ONLY for those specific customers.
-    const knownAdvanceRefs = new Set(
-      allocations
-        .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference)
-        .map((a) => `${a.customerId}|${normalized(a.billReference)}`),
-    );
-    const unmatchedCustomerIds = new Set();
-    for (const inv of pendingInvoices) {
-      for (const draw of inv.advanceDraws) {
-        if (draw.billReference && !knownAdvanceRefs.has(`${inv.customerId}|${normalized(draw.billReference)}`)) {
-          unmatchedCustomerIds.add(inv.customerId);
-        }
-      }
-    }
-    if (unmatchedCustomerIds.size > 0) {
-      const openingDate = context.activeCompany?.booksFrom || scope.dateFrom;
-      const neededCustomers = requestedCustomers.filter((c) => unmatchedCustomerIds.has(c.customerId));
-      const { openingAdvanceAllocations } = await readOpeningBalances(neededCustomers, context, openingDate);
-      for (const openingAdv of openingAdvanceAllocations) {
-        if (!knownAdvanceRefs.has(`${openingAdv.customerId}|${normalized(openingAdv.billReference)}`)) {
-          allocations.push(openingAdv);
-        }
+    for (const priorAdv of priorAdvances.allocations) {
+      const key = `${priorAdv.customerId}|${normalized(priorAdv.billReference)}`;
+      const earliest = earliestAdvanceDate.get(key);
+      if (!earliest || earliest > openingDate) {
+        allocations.push(priorAdv);
+        earliestAdvanceDate.set(key, priorAdv.receiptDate);
       }
     }
   }

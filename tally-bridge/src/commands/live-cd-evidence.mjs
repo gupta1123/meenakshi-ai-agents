@@ -202,15 +202,11 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
       }
     }
   }
-  // Prior-FY advances drawn by early-year (e.g. April) invoices in this company.
-  const priorAdvances = await readPriorContinuationAdvances({
-    command, scope, context, customers: eligibleCustomers, includeJournals: perMt,
-    invoices, currentAllocations: allocations,
-    makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays }) => ({ ...scope, dateFrom, dateTo, customers: eligibleCustomers, cursor: at, chunkDays }),
-  });
-  allocations.push(...priorAdvances.allocations);
-  // Read opening balances + opening advance bill allocations (e.g., prior-FY advances older than 60 days)
-  // BEFORE payment matching so both Opening On-Account credits and Opening Advance refs resolve in one pass.
+  // Read opening balances + opening advance bill allocations BEFORE prior-FY voucher
+  // continuation: Tally's Opening Bill Allocations already hold the exact net carried-forward
+  // advance balance (including prior-FY Agst Ref top-ups like Shri Hari Traders ref "360"
+  // ₹25,316 + ₹4,82,436 = ₹5,07,752). Prior-FY voucher reads then act only as a fallback
+  // for any advance draw still missing from this FY and Opening Balances.
   const customerCredits = [...onAccount];
   if (perMt && /-04-01$/.test(scope.dateFrom)) {
     const invoiced = new Set(invoices.map((invoice) => invoice.customerId));
@@ -223,16 +219,31 @@ export async function fetchLiveCdEvidence(command, context, masterResult) {
       const balance = onAccountBalances.get(normalized(customer.ledgerName));
       if (balance && !balance.isZero()) customerCredits.push({ customerId: customer.customerId, date: scope.dateFrom, amount: balance.toFixed(), source: "Opening on-account balance" });
     }
-    // Add opening advance bills only when that (customerId, billReference) is not already resolved by a voucher advance.
-    const existingAdvanceRefs = new Set(
+    const existingOpeningRefs = new Set(
       allocations
-        .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference)
+        .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference && a.receiptDate <= scope.dateFrom)
         .map((a) => `${a.customerId}|${normalized(a.billReference)}`),
     );
     for (const openingAdv of openingAdvanceAllocations) {
-      if (!existingAdvanceRefs.has(`${openingAdv.customerId}|${normalized(openingAdv.billReference)}`)) {
+      if (!existingOpeningRefs.has(`${openingAdv.customerId}|${normalized(openingAdv.billReference)}`)) {
         allocations.push(openingAdv);
       }
+    }
+  }
+  // Fallback: prior-FY advances drawn by early-year invoices not already covered by Opening Balances.
+  const knownAtOpening = new Set(
+    allocations
+      .filter((a) => ["advance", "new_ref"].includes(a.allocationType) && a.billReference && a.receiptDate <= scope.dateFrom)
+      .map((a) => `${a.customerId}|${normalized(a.billReference)}`),
+  );
+  const priorAdvances = await readPriorContinuationAdvances({
+    command, scope, context, customers: eligibleCustomers, includeJournals: perMt,
+    invoices, currentAllocations: allocations,
+    makeScope: ({ cursor: at, dateFrom, dateTo, chunkDays }) => ({ ...scope, dateFrom, dateTo, customers: eligibleCustomers, cursor: at, chunkDays }),
+  });
+  for (const priorAdv of priorAdvances.allocations) {
+    if (!knownAtOpening.has(`${priorAdv.customerId}|${normalized(priorAdv.billReference)}`)) {
+      allocations.push(priorAdv);
     }
   }
   const unresolvedInvoices = new Set();
