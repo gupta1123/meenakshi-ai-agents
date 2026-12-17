@@ -1057,9 +1057,10 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
     {serverCheck.state?.message && <InlineMessage tone="info">{serverCheck.state.message}</InlineMessage>}
     {scheme === "tod" ? <div className="tod-overview" aria-label="Turnover Discount summary"><div className="tod-overview-meta"><div className="tod-period-context"><StatusBadge status={checkingTod ? "saving" : selectedHistoryRun ? "historical" : "ready"} /><strong>{periodLabel}</strong><span className={periodEnded ? "is-ready" : ""}><CircleAlert size={13} />{checkingTod ? "Checking fresh Tally data…" : selectedHistoryRun ? "Historical calculation snapshot" : periodKeys.size > 1 ? "Includes completed and active periods" : periodEnded ? "Period ended" : periodRow?.period_end ? `Projected until ${formatBusinessDate(periodRow.period_end)}` : "No period calculated yet"}</span></div><div className="tod-overview-actions"><span>{checkingTod && calculationStartedAt ? `Started ${formatDate(calculationStartedAt)}` : lastChecked ? `Calculated ${formatDate(lastChecked)}` : "Not calculated yet"}</span><Button className="button-secondary" disabled={checkingTod} onClick={() => { setSelectedHistoryRun(null); setHistoryTodRows(null); setNotice(null); setEvaluationOpen(true); }}><RefreshCw size={15} />{checkingTod ? "Checking Tally…" : "Calculate period"}</Button>{(serverCheck.state ? serverCheck.state.phase === "reading" : savingTod) && <Button type="button" className="button-secondary" disabled={serverCheck.stopping || serverCheck.state?.job.cancel_requested} onClick={() => { if (serverCheck.state) void serverCheck.stop(); else todCancelRun.current?.abort(); }}>{serverCheck.stopping || serverCheck.state?.job.cancel_requested ? "Stopping…" : "Stop checking"}</Button>}<div className="segmented tod-inline-tabs" aria-label={`${title} views`}><button className={!showEvaluationQueue ? "selected" : ""} onClick={() => { setSelectedHistoryRun(null); setHistoryTodRows(null); setNotice(null); setShowEvaluationQueue(false); }}>Customers</button><button className={showEvaluationQueue ? "selected" : ""} onClick={() => setShowEvaluationQueue(true)}>Run history</button></div></div></div>{!showEvaluationQueue && allRows.length > 0 && <div className="cd-action-cards tod-action-cards" role="tablist" aria-label="Turnover Discount customers">{todBuckets.map((bucket) => {
       const count = todCount(bucket);
+      const tallyCreditedCount = bucket === "created" ? allRows.filter((row) => row.status === "already_credited" && !row.creditNotePosting).length : 0;
       const card = {
         ready: { label: "Ready to create", value: formatMoney(todAmount("ready")), detail: `${count} customer${count === 1 ? "" : "s"}` },
-        created: { label: "Credit Note created", value: String(count), detail: "send from Credit Notes" },
+        created: { label: "Credit Note created", value: String(count), detail: tallyCreditedCount > 0 ? (tallyCreditedCount === count ? "already in Tally" : "in Tally & Credit Notes") : "send from Credit Notes" },
         not_qualified: { label: "Not qualified", value: String(count), detail: "below the first tier" },
         qualified: { label: "Qualified so far", value: formatMoney(todAmount("qualified")), detail: `${count} customer${count === 1 ? "" : "s"} · projected` },
         close: { label: "Close to next tier", value: String(count), detail: "fewest MT needed first" },
@@ -1096,6 +1097,11 @@ type TodPaymentCheckRow = {
   nominalDueDate: string; dueDate: string; shiftedFor: Array<{ date: string; reason: "holiday" | "non_working_day" }>;
   paidInFullOn: string | null; daysTaken: number | null; paidTotal: string; tonnes: string; counted: boolean;
   reason: "paid_in_full_on_time" | "paid_after_due_date" | "partly_paid" | "not_paid";
+  payments?: Array<{ amount: string; receiptDate: string; receiptNumber: string | null }>;
+  creditNotes?: Array<{ amount: string; creditNoteDate: string; creditNoteNumber: string | null }>;
+};
+type ExistingTodCreditNote = {
+  voucherNumber?: string | null; voucherDate?: string | null; amount?: string | number | null; narration?: string | null; tallyGuid?: string | null;
 };
 /** One status chip per TOD row; rank orders the "Status" sort (most urgent first). */
 function todRowState(proposal: Proposal): { label: string; tone: "ready" | "done" | "active" | "warn" | "track" | "idle"; rank: number; hint?: string } {
@@ -1103,10 +1109,11 @@ function todRowState(proposal: Proposal): { label: string; tone: "ready" | "done
   if (posting?.status === "created_verified") return { label: `CN ${posting.verified_voucher_number ?? "created"}`, tone: "done", rank: 5, hint: "Credit Note created and verified in Tally" };
   if (posting && ["failed", "correction_required", "reconciliation_required"].includes(posting.status)) return { label: "CN needs review", tone: "warn", rank: 0 };
   if (posting) return { label: "Creating CN…", tone: "active", rank: 2 };
+  if (proposal.status === "already_credited") return { label: "Credited in Tally", tone: "done", rank: 5, hint: "Existing TOD Credit Note found in Tally" };
   if (["needs_review", "review_invalidated", "pending_approval"].includes(proposal.status)) return { label: "Needs review", tone: "warn", rank: 0 };
   const ended = periodHasEnded(proposal.period_end);
   if (proposal.achieved_tier_id) return ended ? { label: "Ready", tone: "ready", rank: 1, hint: "Ready for a Credit Note" } : { label: "Qualified", tone: "track", rank: 3, hint: `Credit Note after ${formatBusinessDate(proposal.period_end)}` };
-  return (Number(proposal.eligible_tonnes) || 0) > 0 ? { label: ended ? "Not qualified" : "Tracking", tone: "idle", rank: 4 } : { label: "No activity", tone: "idle", rank: 6 };
+  return ((Number(proposal.eligible_tonnes) || 0) > 0 || (proposal.paymentSummary?.total ?? 0) > 0) ? { label: ended ? "Not qualified" : "Tracking", tone: "idle", rank: 4 } : { label: "No activity", tone: "idle", rank: 6 };
 }
 
 type TodSlabScale = Array<{ minimumTonnes: number; label: string }>;
@@ -1361,7 +1368,7 @@ function TodResults({ scaleByRule, reference, rows: filteredRows, allRows, query
           {!historical && <input type="checkbox" aria-label={`Select ${customerName}`} onClick={(event) => event.stopPropagation()} disabled={bulkCreating || !isReady || (!selectedIds.includes(proposal.id) && selectedIds.length >= 25)} checked={selectedIds.includes(proposal.id)} onChange={(event) => setSelectedIds((ids) => event.target.checked ? [...ids, proposal.id] : ids.filter((id) => id !== proposal.id))} />}
           <strong title={customerName}>{customerName}</strong>
         </div>
-        <div className="tod-row-slab"><span className={`tod-tier-badge tod-tier-badge-${tierTone}`} title={tier?.minimumTonnes ? `Slab from ${formatTonnes(tier.minimumTonnes)} MT` : undefined}>{proposal.achieved_tier_id ? tierValue : currentTonnes > 0 ? "Below slab" : "No purchases"}</span></div>
+        <div className="tod-row-slab"><span className={`tod-tier-badge tod-tier-badge-${tierTone}`} title={tier?.minimumTonnes ? `Slab from ${formatTonnes(tier.minimumTonnes)} MT` : undefined}>{proposal.achieved_tier_id ? tierValue : (currentTonnes > 0 || (payment?.total ?? 0) > 0) ? "Below slab" : "No purchases"}</span></div>
         <div className="tod-row-tonnes"><strong>{formatTonnes(currentTonnes)} MT</strong>{scaleByRule.get(proposal.scheme_version_id ?? "")?.length ? <TodSlabBar tonnes={currentTonnes} scale={scaleByRule.get(proposal.scheme_version_id ?? "")!} customerName={customerName} /> : currentTonnes > 0 && <span className="tod-progress-track" role="progressbar" aria-label={`${formatTonnes(currentTonnes)} of ${formatTonnes(targetTonnes)} MT`} aria-valuemin={0} aria-valuemax={targetTonnes} aria-valuenow={currentTonnes}><span style={{ width: `${progress}%` }} /></span>}{nextLabel && <small>{isCloseToNext(proposal) && <b className="tod-close-tag">Close</b>}{nextLabel}</small>}</div>
         {anyPayment && <div className="tod-row-invoices">{payment ? <>
           <strong>{payment.counted}<em> / {payment.total}</em> counted</strong>
@@ -1625,8 +1632,15 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
     // One plain Credit Note status for the top card.
     const posting = detail?.creditNotePosting ?? null;
     const whatsappSent = ["sent", "delivered", "read", "whatsapp_sent"].includes(message?.status ?? "");
-    const noteStatus: { label: string; tone: "muted" | "waiting" | "active" | "done" | "problem" } = !record.achieved_tier_id
+    const existingTodNotes = Array.isArray(formula.existingTodCreditNotes) ? formula.existingTodCreditNotes as ExistingTodCreditNote[] : [];
+    const existingTodLabel = existingTodNotes.map((note) => note.voucherNumber ? `CN ${note.voucherNumber}` : null).filter(Boolean).join(", ");
+    const isAlreadyCreditedInTally = !posting && record.status === "already_credited";
+    const isNeedsReview = !posting && ["needs_review", "review_invalidated", "pending_approval"].includes(record.status);
+    const hasExistingTodMismatch = (record.reason_codes ?? []).includes("existing_tally_tod_credit_note_mismatch");
+    const noteStatus: { label: string; tone: "muted" | "waiting" | "active" | "done" | "problem" } = !record.achieved_tier_id && !isNeedsReview
       ? { label: "Saved result · slab not reached", tone: "muted" }
+      : isAlreadyCreditedInTally ? { label: existingTodLabel ? `Already credited in Tally · ${existingTodLabel}` : "Already credited in Tally", tone: "done" }
+      : isNeedsReview ? { label: hasExistingTodMismatch ? "Held for review · Tally Credit Note differs" : "Held for Finance review", tone: "problem" }
       : !periodEnded ? { label: `Credit Note after ${creationAvailableOn}`, tone: "waiting" }
       : !posting ? { label: "Credit Note not created", tone: "waiting" }
       : ["failed", "correction_required", "reconciliation_required"].includes(posting.status) ? { label: "Credit Note needs attention in Tally", tone: "problem" }
@@ -1653,11 +1667,27 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
     const verdictLabel = (check: TodPaymentCheckRow) => check.counted ? "Counted" : check.reason === "paid_after_due_date" ? "Settled late" : check.reason === "partly_paid" ? "Partly paid" : "Not paid";
     const paymentRow = (check: TodPaymentCheckRow) => {
       const words = paymentWords(check);
+      const receiptEntries = check.payments ?? [];
+      const cnEntries = check.creditNotes ?? [];
+      const entryCount = receiptEntries.length + cnEntries.length;
       return <article key={check.tallyGuid} className={check.counted ? "is-counted" : "is-excluded"}>
         <div><strong>{check.voucherNumber || "Sales invoice"}</strong><small>{formatBusinessDate(check.invoiceDate)} · {formatMoney(check.invoiceAmount)}</small></div>
         <div className="tod-payment-days"><small>{words.due}</small><small className={check.counted ? undefined : "is-problem"}>{words.paid}</small></div>
         <strong className="tod-payment-mt">{formatTonnes(check.tonnes)} MT</strong>
         <span className={`tod-payment-verdict ${check.counted ? "is-counted" : "is-excluded"}`}>{verdictLabel(check)}</span>
+        {entryCount > 0 && <details className="tod-payment-entries">
+          <summary>Settlement entries ({entryCount})</summary>
+          <ul>
+            {receiptEntries.map((entry, idx) => <li key={`r-${idx}`}>
+              <span>{entry.receiptNumber === "Opening" ? "Opening advance" : `Receipt ${entry.receiptNumber || "—"}`} · {formatBusinessDate(entry.receiptDate)}</span>
+              <strong>{formatMoney(entry.amount)}</strong>
+            </li>)}
+            {cnEntries.map((entry, idx) => <li key={`cn-${idx}`}>
+              <span>CN {entry.creditNoteNumber || "—"} · {formatBusinessDate(entry.creditNoteDate)}</span>
+              <strong>{formatMoney(entry.amount)}</strong>
+            </li>)}
+          </ul>
+        </details>}
       </article>;
     };
     const whoFor = customerName ?? record.customer_name ?? "Customer";
@@ -1677,8 +1707,8 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
             <div className={missedChecks.length ? "is-problem" : undefined}><strong>{formatTonnes(missedTonnes)} MT</strong><small>not counted ({missedChecks.length})</small></div>
           </div>
           {missedChecks.length > 0 && remainingTonnes > 0 && <p className={`tod-payment-impact${missedTonnes >= remainingTonnes ? " is-problem" : ""}`}>{missedTonnes >= remainingTonnes
-            ? `Paid on time, these ${missedChecks.length} invoices would have reached the next slab (${formatTonnes(remainingTonnes)} MT needed).`
-            : `Even counted, these would not reach the next slab: ${formatTonnes(remainingTonnes)} MT is needed.`}</p>}
+            ? `Paid on time, ${missedChecks.length === 1 ? "this 1 invoice" : `these ${missedChecks.length} invoices`} would have reached the next slab (${formatTonnes(remainingTonnes)} MT needed).`
+            : `Even if counted, ${missedChecks.length === 1 ? "this invoice" : "these invoices"} would still be below the next slab (${formatTonnes(remainingTonnes)} MT needed).`}</p>}
           {missedChecks.length > 0 && <details className="tod-payment-counted">
             <summary>Review a settlement in Tally</summary>
             <p>Open the ledger for {whoFor}. Check the bill reference, date and amount on the receipt or credit note against each disputed invoice below. After any correction, verify the customer result for this quarter.</p>
@@ -1707,13 +1737,29 @@ function ProposalDrawer({ proposal, onClose, onChanged, onError, customerName, l
         {/* Credit Note status in plain words: not created → created in Tally → sent on WhatsApp. */}
         <div className="tod-hero-note">
           <span className={`tod-note-status is-${noteStatus.tone}`}>{noteStatus.label}</span>
-          {canManage && record.achieved_tier_id && !detail?.creditNotePosting && periodEnded && <Button className="tod-hero-create" disabled={busy || !createReady || refreshIsActive || createAfterRefresh || postingDisabled} title={postingDisabled ? "Credit Note creation is turned off" : freshForCreation ? undefined : "Checks Tally for the latest invoices first"} onClick={startCreate}>{createAfterRefresh ? "Checking Tally…" : "Create Credit Note"}</Button>}
+          {canManage && record.achieved_tier_id && !detail?.creditNotePosting && !isAlreadyCreditedInTally && !isNeedsReview && periodEnded && <Button className="tod-hero-create" disabled={busy || !createReady || refreshIsActive || createAfterRefresh || postingDisabled} title={postingDisabled ? "Credit Note creation is turned off" : freshForCreation ? undefined : "Checks Tally for the latest invoices first"} onClick={startCreate}>{createAfterRefresh ? "Checking Tally…" : "Create Credit Note"}</Button>}
         </div>
         <div className="tod-hero-foot">
           <div><small>{formatBusinessDate(record.period_start)} – {formatBusinessDate(record.period_end)} · {periodEnded ? "complete" : "in progress"}</small><small className="tod-hero-checked">Checked {formatDate(record.latest_evaluated_at)}</small></div>
           {canRefresh && <Button className="button-quiet" disabled={busy || refreshIsActive} onClick={() => void action("refresh")}><RefreshCw size={13} />{refreshIsActive ? "Verifying…" : "Verify"}</Button>}
         </div>
       </div>
+      {(isNeedsReview || existingTodNotes.length > 0) && <section className={`tod-existing-cn-box${isNeedsReview ? " is-review" : ""}`} aria-label="Existing Tally Turnover Discount Credit Notes">
+        <h3>{isNeedsReview ? "Why this customer needs review" : "Existing Turnover Discount Credit Note in Tally"}</h3>
+        {isNeedsReview && <p>{hasExistingTodMismatch
+          ? "Tally already has a Turnover Discount Credit Note for this quarter, but its amount differs from the 25-day payment calculation. Check the voucher below and the Payment check before issuing any credit."
+          : (record.reason_codes ?? []).length ? (record.reason_codes ?? []).map((code) => userLabel(code)).join(" · ") : "Held for Finance review before issuing a Credit Note."}</p>}
+        {existingTodNotes.length > 0 && <ul>
+          {existingTodNotes.map((cn, idx) => <li key={cn.tallyGuid ?? `${cn.voucherNumber ?? "cn"}-${idx}`}>
+            <div>
+              <strong>CN {cn.voucherNumber ?? "—"}</strong>
+              <small>{formatBusinessDate(cn.voucherDate ?? null)}</small>
+              {cn.narration && <small className="tod-cn-narration">{cn.narration}</small>}
+            </div>
+            <strong>{formatMoney(cn.amount ?? 0)}</strong>
+          </li>)}
+        </ul>}
+      </section>}
       {refreshMessage && <InlineMessage tone={refreshRun?.status === "failed" || refreshRun?.status === "completed_with_issues" ? "error" : freshForCreation ? "success" : "info"}>{refreshRun?.error_summary ?? refreshMessage}</InlineMessage>}
       {tallyEvidence?.tiers.length ? <section className="tod-slab-progress"><p className="eyebrow">Discount slab</p><div className="tod-slab-track">{tallyEvidence.tiers.map((tier) => { const minimum = Number(tier.minimum_tonnes); const reached = eligibleTonnes >= minimum; const active = tier.id === record.achieved_tier_id; const label = usesAmountPerMt ? `₹${tier.discount_amount_per_tonne ?? "—"}/MT` : `${tier.discount_percentage}%`; return <div className={`${reached ? "is-reached" : ""} ${active ? "is-active" : ""}`} key={tier.id}><span>{minimum} MT</span><strong>{label}</strong></div>; })}</div></section> : null}
       <div className="tod-drawer-destinations"><button onClick={() => setDrawerView("evidence")}><span><strong>Tally evidence</strong><small>{evidenceVoucherCount} {evidenceVoucherCount === 1 ? "voucher" : "vouchers"} · {productSummary.length} {productSummary.length === 1 ? "product" : "products"}</small></span><ChevronRight size={16} /></button><button onClick={() => setDrawerView("payments")}><span><strong>Payment check</strong><small>{paymentChecks ? `${countedInvoices} of ${paymentChecks.length} invoices paid within 25 days` : typeof formula.paymentCheckTotal === "number" ? `${formula.paymentCheckCounted ?? 0} of ${formula.paymentCheckTotal} invoices paid within 25 days` : "Day calculation per invoice"}</small></span><ChevronRight size={16} /></button>{isAdministrator && <button onClick={() => setDrawerView("audit")}><span><strong>Audit information</strong><small>Rule, customer group and action history</small></span><ChevronRight size={16} /></button>}</div>

@@ -42,6 +42,7 @@
 .days li small { color: var(--muted); font-size: .64rem; }
 .days li em { overflow: hidden; color: #9a5b2e; font-size: .63rem; font-style: normal; font-weight: 650; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .days li[data-kind="invoice"] { background: var(--blue-wash); }
+.days li[data-kind="early"] { border-style: dashed; border-color: #a9d5ba; background: #f4fbf6; }
 .days li[data-kind="off"] { border-style: dashed; background: #f6f4f0; }
 .days li[data-kind="off"] span { color: var(--ink-soft); }
 
@@ -98,7 +99,7 @@
 
 /* Day cards: date, one tag, payment chips. Green = on-time money only. */
 .days li { min-height: 0; }
-.days li small[data-off="true"] { color: #9a5b2e; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.days li small[data-off="true"] { color: #9a5b2e; font-weight: 650; line-height: 1.25; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .days li[data-deadline="true"] { border: 1.5px solid var(--ink); background: #fff; }
 .days li[data-deadline="true"] small { color: var(--ink); font-weight: 800; }
 .days li[data-after="true"] { opacity: .7; background: #fbf7f4; }

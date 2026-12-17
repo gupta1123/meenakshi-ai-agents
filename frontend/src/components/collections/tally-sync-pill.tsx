@@ -51,7 +51,7 @@ export function TallySyncPill({ tallyStatus }: { tallyStatus: string }) {
   }
 
   const view = !connected
-    ? { tone: "bad", title: tallyStatus.includes("mismatch") ? "Other company open in Tally" : "Tally not connected", sub: "Open Tally and the connector" }
+    ? { tone: "bad", title: tallyStatus.includes("mismatch") ? "Other company open in Tally" : "Tally not connected", sub: "Open Tally connector" }
     : !status ? { tone: "ok", title: "Tally connected", sub: "" }
     : status.state === "syncing" ? { tone: "busy", title: "Updating from Tally…", sub: status.lastSyncedAt ? `last synced ${ago(status.lastSyncedAt)}` : "" }
     : status.state === "changes_pending" ? { tone: "warn", title: "Tally has changes", sub: "updating shortly" }

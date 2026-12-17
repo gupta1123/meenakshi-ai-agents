@@ -2419,11 +2419,11 @@ input:hover, select:hover, textarea:hover { border-color: #b7aa99; }
 
 /* ── Cash Discount per-MT results page ──────────────────────────────────── */
 .cd-settlement-card { padding: 13px 14px 14px; }
-.cd-settlement-table .table-head, .cd-settlement-table > article { grid-template-columns: minmax(170px, 1.4fr) minmax(120px, 1fr) minmax(130px, 1fr) minmax(130px, 1fr) minmax(170px, 1.2fr); gap: 14px; align-items: center; }
+.cd-settlement-table .table-head, .cd-settlement-table > article { grid-template-columns: minmax(170px, 1.35fr) minmax(110px, .85fr) minmax(185px, 1.3fr) minmax(115px, .85fr) minmax(175px, 1.15fr); gap: 14px; align-items: center; }
 .cd-settlement-table > article { min-height: 54px; padding-block: 8px; }
 .cd-settlement-table > article > div { display: grid; gap: 3px; min-width: 0; }
 .cd-settlement-table strong { font-size: .78rem; font-variant-numeric: tabular-nums; }
-.cd-settlement-table small { color: #6f675c; font-size: .68rem; font-variant-numeric: tabular-nums; }
+.cd-settlement-table small { color: #6f675c; font-size: .68rem; font-variant-numeric: tabular-nums; white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.35; }
 .cd-settlement-note { justify-items: end; text-align: right; }
 .cd-settlement-note .field-error { max-width: 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
 .cd-settlement-note .button { min-height: 30px; padding: 4px 11px; font-size: .72rem; }
@@ -2502,6 +2502,22 @@ input:hover, select:hover, textarea:hover { border-color: #b7aa99; }
 .tod-payment-list small.is-problem { color: #9f3228; font-weight: 650; }
 .tod-payment-counted { border-top: 1px solid var(--line); }
 .tod-payment-counted > summary { padding: 11px 0; color: var(--ink-soft); font-size: .74rem; font-weight: 700; cursor: pointer; }
+.tod-payment-entries { grid-column: 1 / -1; margin-top: 2px; padding-top: 4px; border-top: 1px dashed #ece6dc; }
+.tod-payment-entries > summary { color: var(--muted); font-size: .66rem; font-weight: 650; cursor: pointer; }
+.tod-payment-entries > ul { display: grid; gap: 4px; margin: 6px 0 0; padding: 6px 10px; border-radius: 8px; background: #faf8f4; list-style: none; }
+.tod-payment-entries > ul li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: .68rem; color: var(--ink-soft); }
+.tod-payment-entries > ul li strong { color: var(--ink); font-size: .68rem; font-variant-numeric: tabular-nums; }
+.tod-existing-cn-box { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid #d9e8dd; border-radius: 12px; background: #f7fbf8; }
+.tod-existing-cn-box.is-review { border-color: #ecd7b2; background: #fdf9f0; }
+.tod-existing-cn-box h3 { margin: 0; font-size: .78rem; color: var(--ink); }
+.tod-existing-cn-box p { margin: 0; font-size: .72rem; line-height: 1.45; color: var(--ink-soft); }
+.tod-existing-cn-box ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.tod-existing-cn-box li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
+.tod-existing-cn-box li > div { display: grid; gap: 2px; min-width: 0; }
+.tod-existing-cn-box li strong { font-size: .76rem; font-variant-numeric: tabular-nums; color: var(--ink); }
+.tod-existing-cn-box li small { font-size: .66rem; color: var(--muted); }
+.tod-existing-cn-box .tod-cn-narration { color: var(--ink-soft); overflow-wrap: anywhere; }
+.cd-card-total { color: #8a8175 !important; font-size: .61rem !important; }
 
 /* TOD page: empty cards recede; row text wraps instead of being cut. */
 .cd-action-card.is-empty { opacity: .55; }
