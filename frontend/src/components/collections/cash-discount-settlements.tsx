@@ -112,16 +112,18 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   const [query, setQuery] = useState("");
   const [groupFilter, setGroupFilter] = useState("all");
   const [segmentFilter, setSegmentFilter] = useState("all");
+  const [yearFilter, setYearFilter] = useState("all");
+  const [creditFilter, setCreditFilter] = useState<"all" | "not_credited" | "credited" | "needs_review">("all");
   // Large periods produce thousands of invoices; draw one page at a time.
   const PAGE_SIZE = 50;
   const [page, setPage] = useState(1);
-  useEffect(() => { setPage(1); }, [tab, query, groupFilter, segmentFilter]);
+  useEffect(() => { setPage(1); }, [tab, query, groupFilter, segmentFilter, yearFilter, creditFilter]);
   const [busyId, setBusyId] = useState<string | null>(null);
   // Bulk creation inside a group, like the Turnover Discount page (25 at a time).
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const [bulkCreating, setBulkCreating] = useState(false);
-  useEffect(() => { setSelectedIds([]); }, [tab, groupFilter, segmentFilter, query]);
+  useEffect(() => { setSelectedIds([]); }, [tab, groupFilter, segmentFilter, yearFilter, creditFilter, query]);
   const [openGuid, setOpenGuid] = useState<string | null>(null);
   // Linked from a Credit Note: open that invoice's panel once results are loaded.
   const linkedInvoice = useSearchParams()?.get("invoice") ?? null;
@@ -372,14 +374,36 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   }, [linkedInvoice, linkHandled, rows]);
   const inTab = (row: CdSettlementRow) => tab === "all" ? true : tab === "other" ? ["awaiting_payment", "needs_review"].includes(row.category) : row.category === tab;
   const q = query.trim().toLowerCase();
+  const fyOf = (row: CdSettlementRow) => {
+    const d = row.invoiceDate?.slice(0, 10) ?? "";
+    if (!/^\d{4}-\d{2}/.test(d)) return "";
+    const y = Number(d.slice(0, 4));
+    const m = Number(d.slice(5, 7));
+    const start = m >= 4 ? y : y - 1;
+    return `FY ${start}-${String((start + 1) % 100).padStart(2, "0")}`;
+  };
+  const isCreditedRow = (row: CdSettlementRow) => {
+    const note = data?.creditNotes[row.invoiceGuid];
+    return note?.status === "created_verified" || row.status === "credited" || Boolean(row.reviewedCredit && row.reviewedCredit.remaining === 0 && row.reviewedCredit.credited > 0);
+  };
+  const matchesCreditFilter = (row: CdSettlementRow) => {
+    if (creditFilter === "all") return true;
+    const credited = isCreditedRow(row);
+    if (creditFilter === "credited") return credited;
+    if (creditFilter === "needs_review") return !credited && (row.status === "credit_note_review" || row.status === "needs_review" || Boolean(row.creditNoteReviewRequired && !row.reviewedCredit));
+    // not_credited: discount earned (or short-payment review) with no Credit Note recorded yet (including post-GST-deadline FY 25-26 bills).
+    return !credited && (["ready", "review"].includes(row.status) || Boolean(row.reviewedCredit && row.reviewedCredit.remaining > 0));
+  };
+  const years = useMemo(() => [...new Set(rows.map((row) => fyOf(row)).filter(Boolean))].sort(), [rows]);
   const segments = useMemo(() => [...new Set(rows.map((row) => row.segmentLabel).filter(Boolean))].sort(), [rows]);
   const candidateByInvoice = useMemo(() => new Map((data?.candidates ?? []).map((candidate) => [candidate.invoice_tally_guid, candidate])), [data?.candidates]);
   const groupKey = (row: CdSettlementRow) => row.customerGroup || NO_GROUP;
-  const matchesFilters = (row: CdSettlementRow) => (groupFilter === "all" || groupKey(row) === groupFilter) && (segmentFilter === "all" || row.segmentLabel === segmentFilter);
+  const yearRows = useMemo(() => yearFilter === "all" ? rows : rows.filter((row) => fyOf(row) === yearFilter), [rows, yearFilter]);
+  const matchesFilters = (row: CdSettlementRow) => (groupFilter === "all" || groupKey(row) === groupFilter) && (segmentFilter === "all" || row.segmentLabel === segmentFilter) && matchesCreditFilter(row);
   // Salesperson groups for the selected category, like the Turnover Discount page.
   const groupSummaries = useMemo(() => {
     const byGroup = new Map<string, { key: string; name: string; invoices: number; customers: Set<string>; segments: Set<string>; credit: number; billed: number; tonnes: number; toCreate: number; toCreateAmount: number; created: number }>();
-    for (const row of rows) {
+    for (const row of yearRows) {
       if (!inTab(row) || (segmentFilter !== "all" && row.segmentLabel !== segmentFilter)) continue;
       const key = groupKey(row);
       const group = byGroup.get(key) ?? { key, name: key === NO_GROUP ? "No group" : key, invoices: 0, customers: new Set<string>(), segments: new Set<string>(), credit: 0, billed: 0, tonnes: 0, toCreate: 0, toCreateAmount: 0, created: 0 };
@@ -399,11 +423,12 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
     return [...byGroup.values()]
       .map((group) => ({ ...group, customers: group.customers.size, segments: [...group.segments].sort() }))
       .sort((left, right) => right.credit - left.credit || right.invoices - left.invoices || left.name.localeCompare(right.name));
-  }, [rows, tab, segmentFilter, data, candidateByInvoice, requiresRecheck]);
-  // Cards first; a search goes straight to matching invoices across groups.
-  const showCards = groupFilter === "all" && !q && groupSummaries.length > 1;
-  const visible = rows.filter(inTab).filter(matchesFilters).filter((row) => !q || row.customerName.toLowerCase().includes(q) || (row.invoiceNumber ?? "").toLowerCase().includes(q));
-  const scopedRows = useMemo(() => groupFilter === "all" ? rows : rows.filter((row) => (row.customerGroup || NO_GROUP) === groupFilter), [rows, groupFilter]);
+  }, [yearRows, tab, segmentFilter, data, candidateByInvoice, requiresRecheck]);
+  // Cards first; a search or Credit Note status filter goes straight to matching invoices across groups.
+  const showCards = groupFilter === "all" && !q && creditFilter === "all" && groupSummaries.length > 1;
+  const visible = yearRows.filter(inTab).filter(matchesFilters).filter((row) => !q || row.customerName.toLowerCase().includes(q) || (row.invoiceNumber ?? "").toLowerCase().includes(q));
+  const visibleCreditTotal = visible.reduce((sum, row) => sum + Number(row.reviewedCredit?.remaining ?? row.creditAmount ?? 0), 0);
+  const scopedRows = useMemo(() => groupFilter === "all" ? yearRows : yearRows.filter((row) => (row.customerGroup || NO_GROUP) === groupFilter), [yearRows, groupFilter]);
   const counts = useMemo(() => Object.fromEntries(TABS.map((item) => [item.key, scopedRows.filter((row) => item.key === "all" ? true : item.key === "other" ? ["awaiting_payment", "needs_review"].includes(row.category) : row.category === item.key).length])), [scopedRows]);
   // Still to create: has a Credit Note amount, not yet credited, GST deadline not passed.
   const pendingAmount = (key: Tab) => scopedRows.filter(row => key === "all" || row.category === key).reduce((total,row) => {
@@ -485,10 +510,12 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
     </div>}
     {rows.length > 0 && <section className="surface-card cd-settlement-card">
       <div className="tod-results-bar"><div className="tod-table-title">
-          {(groupFilter !== "all" || (q && groupSummaries.length > 1)) && <button type="button" className="tod-group-back" onClick={() => { setGroupFilter("all"); setQuery(""); }} aria-label="Back to customer groups"><ChevronLeft size={16} />Groups</button>}
-          <h2>{groupFilter !== "all" ? `${groupFilter === NO_GROUP ? "No group" : groupFilter} · ${activeTab.label}` : q && groupSummaries.length > 1 ? `Search results · ${activeTab.label}` : showCards ? <>Customer groups <span>{groupSummaries.length}</span></> : activeTab.label}</h2>
-          {!showCards && <p className="tod-table-summary"><span>{activeTab.hint}</span></p>}</div>
+          {(groupFilter !== "all" || ((q || creditFilter !== "all") && groupSummaries.length > 1)) && <button type="button" className="tod-group-back" onClick={() => { setGroupFilter("all"); setQuery(""); setCreditFilter("all"); }} aria-label="Back to customer groups"><ChevronLeft size={16} />Groups</button>}
+          <h2>{groupFilter !== "all" ? `${groupFilter === NO_GROUP ? "No group" : groupFilter} · ${activeTab.label}` : creditFilter !== "all" ? `${creditFilter === "not_credited" ? "Not credited yet" : creditFilter === "credited" ? "Already credited" : "Needs review"} · ${activeTab.label}` : q && groupSummaries.length > 1 ? `Search results · ${activeTab.label}` : showCards ? <>Customer groups <span>{groupSummaries.length}</span></> : activeTab.label}</h2>
+          {!showCards && <p className="tod-table-summary"><span>{creditFilter !== "all" ? `${visible.length.toLocaleString("en-IN")} invoice${visible.length === 1 ? "" : "s"} · ${formatMoney(visibleCreditTotal)}` : activeTab.hint}</span></p>}</div>
         <div className="cd-results-filters">
+          {years.length > 1 && <label><span className="sr-only">Financial year</span><select aria-label="Financial year" value={yearFilter} onChange={(event) => setYearFilter(event.target.value)}><option value="all">All FYs</option>{years.map((fy) => <option key={fy} value={fy}>{fy}</option>)}</select></label>}
+          <label><span className="sr-only">Credit Note status</span><select aria-label="Credit Note status" value={creditFilter} onChange={(event) => setCreditFilter(event.target.value as typeof creditFilter)}><option value="all">All statuses</option><option value="not_credited">Not credited yet</option><option value="credited">Already credited</option><option value="needs_review">Needs review</option></select></label>
           {segments.length > 1 && <label><span className="sr-only">Segment</span><select value={segmentFilter} onChange={(event) => setSegmentFilter(event.target.value)}><option value="all">All segments</option>{segments.map((segment) => <option key={segment} value={segment}>{segment}</option>)}</select></label>}
           <label className="tod-results-search"><span className="sr-only">Find customer or invoice</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search customer or invoice" /></label>
         </div></div>
