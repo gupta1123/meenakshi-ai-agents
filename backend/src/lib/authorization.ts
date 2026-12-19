@@ -25,7 +25,7 @@ export type MeenakshiAccessScope = {
   roles: MeenakshiRole[];
 };
 
-const ACCESS_CACHE_TTL_MS = 15_000;
+const ACCESS_CACHE_TTL_MS = 60_000;
 const organizationAccessCache = new Map<string, { expiresAt: number; request: Promise<MeenakshiAccessScope> }>();
 const companyAccessCache = new Map<string, { expiresAt: number; request: Promise<MeenakshiAccessScope & { company: CompanyRow }> }>();
 

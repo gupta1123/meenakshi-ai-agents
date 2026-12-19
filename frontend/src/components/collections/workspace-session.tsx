@@ -74,7 +74,7 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
           const [proposalData, launchData, reference] = await Promise.all([
             apiRequest<{ proposals: Proposal[] }>(token, `${base}/evaluations/proposals?schemeType=tod&activeOnly=true`),
             apiRequest<{ launchControl: LaunchControl }>(token, `${base}/launch-control`).catch(() => ({ launchControl: null })),
-            apiRequest<ReferenceData>(token, `${base}/rulebook/reference-data`).catch(() => null),
+            apiRequest<ReferenceData>(token, `${base}/rulebook/reference-data?groupsOnly=1`).catch(() => null),
           ]);
           return { ...emptyData, proposals: proposalData.proposals, launchControl: launchData.launchControl, reference };
         }
@@ -112,7 +112,7 @@ export function WorkspaceSessionProvider({ email, signOut, children }: { email: 
         if (pathname === "/rulebook") return { ...emptyData };
         return { ...emptyData };
       })();
-      workspaceRequestCache.set(cacheKey, { expiresAt: Date.now() + 5_000, request });
+      workspaceRequestCache.set(cacheKey, { expiresAt: Date.now() + 60_000, request });
       const nextData = await request;
       if (sequence === loadSequence.current) setData(nextData);
     } catch (cause) {

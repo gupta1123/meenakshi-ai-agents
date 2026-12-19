@@ -720,16 +720,18 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
     for (const proposal of data.proposals) merged.set(proposal.id, proposal);
     return [...merged.values()].filter((proposal) => proposal.scheme_type === scheme);
   }, [data.proposals, periodRows, scheme]);
-  const allSavedRows = allSchemeRows.filter((proposal) => proposal.scheme_type === scheme
-    && (scheme !== "tod" || (proposal.status !== "not_in_scheme" && (!localTodBootstrap || proposal.scheme_version_id === localTodBootstrap.activeSchemeVersionId))));
-  const savedRows = scheme === "tod" && selectedTodPeriodKey
-      ? allSavedRows.filter((proposal) => `${proposal.period_start}:${proposal.period_end}` === selectedTodPeriodKey)
-      : allSavedRows;
-  const localKeys = new Set(localTodRows.map((proposal) => proposal.entitlement_key).filter(Boolean));
-  const localPeriodRows = selectedTodPeriodKey ? localTodRows.filter((proposal) => periodKeyOf(proposal) === selectedTodPeriodKey) : localTodRows;
-  const allRows = scheme === "tod" && selectedHistoryRun && historyTodRows
-    ? historyTodRows
-    : scheme === "tod" ? [...localPeriodRows, ...savedRows.filter((proposal) => !proposal.entitlement_key || !localKeys.has(proposal.entitlement_key))] : savedRows;
+  const allSavedRows = useMemo(() => allSchemeRows.filter((proposal) => proposal.scheme_type === scheme
+    && (scheme !== "tod" || (proposal.status !== "not_in_scheme" && (!localTodBootstrap || proposal.scheme_version_id === localTodBootstrap.activeSchemeVersionId)))), [allSchemeRows, localTodBootstrap, scheme]);
+  const savedRows = useMemo(() => scheme === "tod" && selectedTodPeriodKey
+    ? allSavedRows.filter((proposal) => `${proposal.period_start}:${proposal.period_end}` === selectedTodPeriodKey)
+    : allSavedRows, [allSavedRows, scheme, selectedTodPeriodKey]);
+  const allRows = useMemo(() => {
+    if (scheme === "tod" && selectedHistoryRun && historyTodRows) return historyTodRows;
+    if (scheme !== "tod") return savedRows;
+    const localKeys = new Set(localTodRows.map((proposal) => proposal.entitlement_key).filter(Boolean));
+    const localPeriodRows = selectedTodPeriodKey ? localTodRows.filter((proposal) => periodKeyOf(proposal) === selectedTodPeriodKey) : localTodRows;
+    return [...localPeriodRows, ...savedRows.filter((proposal) => !proposal.entitlement_key || !localKeys.has(proposal.entitlement_key))];
+  }, [historyTodRows, localTodRows, savedRows, scheme, selectedHistoryRun, selectedTodPeriodKey]);
   useEffect(() => {
     if (!openReadyView || readyViewApplied.current) return;
     const latestReady = readyTodCreditNotes(data).map(periodKeyOf).filter((key): key is string => Boolean(key)).sort().at(-1);
@@ -801,10 +803,10 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
     viewRunResults(run, isLatest);
   };
 
-  const preloadLocalTodBootstrap = useCallback(async (asOfDate?: string, fresh = false) => {
+  const preloadLocalTodBootstrap = useCallback(async (asOfDate?: string, fresh = false, summaryOnly = false) => {
     const token = await accessToken();
     if (!token) throw new Error("Sign in again before calculating Turnover Discounts.");
-    const query = [asOfDate ? `asOfDate=${encodeURIComponent(asOfDate)}` : "", fresh ? "fresh=1" : ""].filter(Boolean).join("&");
+    const query = [asOfDate ? `asOfDate=${encodeURIComponent(asOfDate)}` : "", fresh ? "fresh=1" : "", summaryOnly ? "summaryOnly=1" : ""].filter(Boolean).join("&");
     const suffix = query ? `?${query}` : "";
     const bootstrap = await apiRequest<LocalTodBootstrap>(token, `/api/companies/${company.id}/evaluations/tod/local-bootstrap${suffix}`);
     bootstrapForCompany.current = company.id;
@@ -827,7 +829,7 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
       const start = last?.start ?? next.run.period_start, end = last?.end ?? next.run.period_end;
       if (start && end) setSelectedTodPeriodKey(`${start}:${end}`);
       await refresh();
-      await preloadLocalTodBootstrap(undefined, true);
+      await preloadLocalTodBootstrap(undefined, true, true);
     } else setError(next.message ?? "The server check did not finish. Review Calculation history before trying again.");
   });
   const checkingTod = savingTod || Boolean(serverCheck.state) || serverCheck.looking;
@@ -850,7 +852,7 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
     setPeriodRows([]);
     setSelectedHistoryRun(null);
     setHistoryTodRows(null);
-    void preloadLocalTodBootstrap().catch(() => {});
+    void preloadLocalTodBootstrap(undefined, false, true).catch(() => {});
   }, [company.id, preloadLocalTodBootstrap, scheme]);
 
   const runLocalTodCalculation = async (selectedDates: string | string[]) => {
@@ -924,7 +926,7 @@ function DiscountPageBody({ scheme, data, refresh, setNotice, setError, customer
           await finishCalculationEvent(token, company.id, eventId, { outcome: "succeeded", timings, connectorVersion: version });
           eventId = null;
           await refresh();
-          await preloadLocalTodBootstrap(undefined, true);
+          await preloadLocalTodBootstrap(undefined, true, true);
           setLocalTodRows([]);
           setShowEvaluationQueue(false);
           setNotice("Turnover Discount results are saved. Open any customer to view the calculation.");

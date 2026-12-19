@@ -163,7 +163,7 @@ export function AuthGate({ children }: { children: (props: { email: string; sign
       }
     };
     void resolveActiveCompany();
-    const timer = window.setInterval(() => { void resolveActiveCompany(); }, 15_000);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void resolveActiveCompany(); }, 60_000);
     return () => { active = false; window.clearInterval(timer); };
   }, [activeCompanyRefresh, availableCompanies, bootstrap, companySelection.companyId, token]);
 

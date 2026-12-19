@@ -129,13 +129,16 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   const linkedInvoice = useSearchParams()?.get("invoice") ?? null;
   const [linkHandled, setLinkHandled] = useState(false);
   const [calendar, setCalendar] = useState<Calendar | null>(null);
+  const calendarCompanyRef = useRef<string | null>(null);
   useEffect(() => {
+    if (!openGuid || calendarCompanyRef.current === company.id) return;
+    calendarCompanyRef.current = company.id;
     void (async () => {
       const token = await accessToken(); if (!token) return;
       try { const response = await apiRequest<{ calendars: Calendar[] }>(token, `/api/companies/${company.id}/calendars`); setCalendar(response.calendars[0] ?? null); }
-      catch { setCalendar(null); }
+      catch { calendarCompanyRef.current = null; setCalendar(null); }
     })();
-  }, [company.id]);
+  }, [company.id, openGuid]);
 
   // The active rule opens in a side panel here instead of leaving for the Rulebook.
   const [ruleOpen, setRuleOpen] = useState(false);
@@ -183,18 +186,20 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   useEffect(() => {
     if (!openGuid || liveRows || rowDetails[openGuid]) return;
     let cancelled = false;
+    const knownRow = data?.results.find((item) => item.invoiceGuid === openGuid);
+    const yearParam = knownRow?.companyId ? `&yearCompanyId=${encodeURIComponent(knownRow.companyId)}` : "";
     void (async () => {
       try {
         const token = await accessToken();
         if (!token || cancelled) return;
-        const result = await apiRequest<{ row: CdSettlementRow | null }>(token, `/api/companies/${company.id}/cash-discount/settlements?invoice=${encodeURIComponent(openGuid)}`, { timeoutMs: 30_000 });
+        const result = await apiRequest<{ row: CdSettlementRow | null }>(token, `/api/companies/${company.id}/cash-discount/settlements?invoice=${encodeURIComponent(openGuid)}${yearParam}`, { timeoutMs: 30_000 });
         if (!cancelled && result.row) {
           setRowDetails((current) => ({ ...current, [openGuid]: result.row! }));
         }
       } catch { /* keep the summary row visible in the drawer */ }
     })();
     return () => { cancelled = true; };
-  }, [company.id, liveRows, openGuid, rowDetails]);
+  }, [company.id, data?.results, liveRows, openGuid, rowDetails]);
   const serverCheck = useServerCheck(company.id, "cd", tallyMode.mode === "server", accessToken, async (next) => {
     if (next.job.status === "succeeded" && next.run?.status === "completed") {
       await load(true);
@@ -426,17 +431,37 @@ export function CashDiscountSettlementsPage({ isAdministrator, setNotice, tallyM
   }, [yearRows, tab, segmentFilter, data, candidateByInvoice, requiresRecheck]);
   // Cards first; a search or Credit Note status filter goes straight to matching invoices across groups.
   const showCards = groupFilter === "all" && !q && creditFilter === "all" && groupSummaries.length > 1;
-  const visible = yearRows.filter(inTab).filter(matchesFilters).filter((row) => !q || row.customerName.toLowerCase().includes(q) || (row.invoiceNumber ?? "").toLowerCase().includes(q));
-  const visibleCreditTotal = visible.reduce((sum, row) => sum + Number(row.reviewedCredit?.remaining ?? row.creditAmount ?? 0), 0);
+  const { visible, visibleCreditTotal } = useMemo(() => {
+    const out: CdSettlementRow[] = [];
+    let total = 0;
+    for (const row of yearRows) {
+      if (!inTab(row) || !matchesFilters(row)) continue;
+      if (q && !row.customerName.toLowerCase().includes(q) && !(row.invoiceNumber ?? "").toLowerCase().includes(q)) continue;
+      out.push(row);
+      total += Number(row.reviewedCredit?.remaining ?? row.creditAmount ?? 0);
+    }
+    return { visible: out, visibleCreditTotal: total };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [yearRows, tab, groupFilter, segmentFilter, creditFilter, q, data?.creditNotes]);
   const scopedRows = useMemo(() => groupFilter === "all" ? yearRows : yearRows.filter((row) => (row.customerGroup || NO_GROUP) === groupFilter), [yearRows, groupFilter]);
-  const counts = useMemo(() => Object.fromEntries(TABS.map((item) => [item.key, scopedRows.filter((row) => item.key === "all" ? true : item.key === "other" ? ["awaiting_payment", "needs_review"].includes(row.category) : row.category === item.key).length])), [scopedRows]);
-  // Still to create: has a Credit Note amount, not yet credited, GST deadline not passed.
-  const pendingAmount = (key: Tab) => scopedRows.filter(row => key === "all" || row.category === key).reduce((total,row) => {
-    const note=data?.creditNotes[row.invoiceGuid];
-    if(row.reviewedCredit) return total + (!requiresRecheck && !row.gstDeadlinePassed && (!note || ["failed","cancelled"].includes(note.status)) ? row.reviewedCredit.remaining : 0);
-    return total + (canCreateCashDiscountNote(row,candidateByInvoice.get(row.invoiceGuid),note,requiresRecheck) ? Number(row.creditAmount) : 0);
-  },0);
-  const tabAmount = (key: Tab) => scopedRows.filter((row) => key === "all" || row.category === key).reduce((total, row) => total + Number(row.creditAmount || 0), 0);
+  const { counts, pendingByTab, totalByTab } = useMemo(() => {
+    const c: Record<string, number> = { all: 0, full_payment: 0, over_ninety_percent: 0, discounted_payment: 0, other: 0 };
+    const p: Record<string, number> = { all: 0, full_payment: 0, over_ninety_percent: 0, discounted_payment: 0, other: 0 };
+    const t: Record<string, number> = { all: 0, full_payment: 0, over_ninety_percent: 0, discounted_payment: 0, other: 0 };
+    for (const row of scopedRows) {
+      const amt = Number(row.creditAmount || 0);
+      const note = data?.creditNotes[row.invoiceGuid];
+      const pend = row.reviewedCredit
+        ? (!requiresRecheck && !row.gstDeadlinePassed && (!note || ["failed", "cancelled"].includes(note.status)) ? row.reviewedCredit.remaining : 0)
+        : (canCreateCashDiscountNote(row, candidateByInvoice.get(row.invoiceGuid), note, requiresRecheck) ? amt : 0);
+      c.all += 1; p.all += pend; t.all += amt;
+      const bucket = ["awaiting_payment", "needs_review"].includes(row.category) ? "other" : row.category;
+      if (bucket in c) { c[bucket] += 1; p[bucket] += pend; t[bucket] += amt; }
+    }
+    return { counts: c, pendingByTab: p, totalByTab: t };
+  }, [scopedRows, data?.creditNotes, candidateByInvoice, requiresRecheck]);
+  const pendingAmount = (key: Tab) => pendingByTab[key] ?? 0;
+  const tabAmount = (key: Tab) => totalByTab[key] ?? 0;
   const activeTab = TABS.find((item) => item.key === tab)!;
   const creatableCandidate = (row: CdSettlementRow) => {
     const candidate = candidateByInvoice.get(row.invoiceGuid);

@@ -1,4 +1,5 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
+import { createMemoryCache } from "@/lib/api/memory-cache";
 import { MeenakshiAccessError, requireMeenakshiCompanyAccess } from "@/lib/authorization";
 import { toSafeCreditNoteDocument, type CreditNoteDocumentRow } from "@/lib/credit-note-documents";
 import { isUuid } from "@/lib/security";
@@ -6,6 +7,8 @@ import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 type RouteContext = { params: Promise<{ companyId: string; proposalId: string }> };
 export function OPTIONS(request: Request) { return optionsWithCors(request); }
+
+const proposalDetailCache = createMemoryCache<Record<string, unknown>>(60_000, 300);
 
 type NotificationSummary = {
   eventType: "cd_shortfall" | "cd_credit_note_created" | "tod_tier_reached" | "tod_credit_note_created" | null;
@@ -31,34 +34,34 @@ async function notificationSummary(input: {
   if (!eventType) return { eventType: null, messageId: null, status: null, canQueue: false, blockedReason: "A message is not applicable at the current workflow state." };
 
   const supabase = createSupabaseAdminClient();
-  if (eventType === "tod_tier_reached") {
-    const { data: tierIssue, error: tierIssueError } = await supabase.from("processing_issues")
-      .select("id").eq("company_id", input.companyId).eq("proposal_id", input.proposal.id)
-      .eq("issue_type", "tod_tier_reduced_after_notification").in("status", ["open", "in_progress"]).limit(1).maybeSingle();
-    if (tierIssueError) throw tierIssueError;
-    if (tierIssue) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "A previously messaged TOD tier was reduced after refreshed Tally data. Review is required before any further customer message." };
-  }
   let existingQuery = supabase.from("notification_messages")
     .select("id, status").eq("company_id", input.companyId).eq("proposal_id", input.proposal.id).eq("event_type", eventType);
   if (eventType === "tod_tier_reached" && input.proposal.achieved_tier_id) {
     existingQuery = existingQuery.eq("business_event_key", `phase6:tod_tier_reached:${input.proposal.id}:${input.proposal.achieved_tier_id}`);
   }
-  const { data: existing, error: existingError } = await existingQuery.order("created_at", { ascending: false }).limit(1).maybeSingle();
-  if (existingError) throw existingError;
-  if (existing) return { eventType, messageId: existing.id, status: existing.status, canQueue: false, blockedReason: "An event already exists for this business action." };
-
-  const { data: contact, error: contactError } = await supabase.from("customer_contacts")
-    .select("id").eq("company_id", input.companyId).eq("customer_id", input.proposal.customer_id).eq("is_active", true)
-    .order("is_primary", { ascending: false }).order("entered_at", { ascending: true }).limit(1).maybeSingle();
-  if (contactError) throw contactError;
-  if (!contact) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "No active controlled customer contact is recorded." };
-  const [{ data: optIn, error: optInError }, { data: template, error: templateError }] = await Promise.all([
-    supabase.from("whatsapp_opt_ins").select("id").eq("company_id", input.companyId).eq("customer_contact_id", contact.id).eq("is_opted_in", true).is("revoked_at", null).limit(1).maybeSingle(),
+  const [tierIssueRes, existingRes, contactRes, templateRes] = await Promise.all([
+    eventType === "tod_tier_reached"
+      ? supabase.from("processing_issues").select("id").eq("company_id", input.companyId).eq("proposal_id", input.proposal.id)
+          .eq("issue_type", "tod_tier_reduced_after_notification").in("status", ["open", "in_progress"]).limit(1).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    existingQuery.order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    supabase.from("customer_contacts")
+      .select("id").eq("company_id", input.companyId).eq("customer_id", input.proposal.customer_id).eq("is_active", true)
+      .order("is_primary", { ascending: false }).order("entered_at", { ascending: true }).limit(1).maybeSingle(),
     supabase.from("whatsapp_templates").select("id").eq("organization_id", input.organizationId).eq("event_type", eventType).eq("is_active", true).limit(1).maybeSingle(),
   ]);
-  if (optInError || templateError) throw optInError ?? templateError;
+  if (tierIssueRes.error) throw tierIssueRes.error;
+  if (tierIssueRes.data) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "A previously messaged TOD tier was reduced after refreshed Tally data. Review is required before any further customer message." };
+  if (existingRes.error) throw existingRes.error;
+  if (existingRes.data) return { eventType, messageId: existingRes.data.id, status: existingRes.data.status, canQueue: false, blockedReason: "An event already exists for this business action." };
+  if (contactRes.error) throw contactRes.error;
+  if (!contactRes.data) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "No active controlled customer contact is recorded." };
+  if (templateRes.error) throw templateRes.error;
+  if (!templateRes.data) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "No active approved WhatsApp template is available for this event." };
+  const { data: optIn, error: optInError } = await supabase.from("whatsapp_opt_ins")
+    .select("id").eq("company_id", input.companyId).eq("customer_contact_id", contactRes.data.id).eq("is_opted_in", true).is("revoked_at", null).limit(1).maybeSingle();
+  if (optInError) throw optInError;
   if (!optIn) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "The active controlled contact has no recorded WhatsApp opt-in." };
-  if (!template) return { eventType, messageId: null, status: null, canQueue: false, blockedReason: "No active approved WhatsApp template is available for this event." };
   return { eventType, messageId: null, status: null, canQueue: true, blockedReason: null };
 }
 
@@ -117,8 +120,15 @@ export async function GET(request: Request, context: RouteContext) {
     if (!isUuid(companyId) || !isUuid(proposalId)) return jsonWithCors(request, { error: "Invalid company or proposal id." }, { status: 400 });
     const { company } = await requireMeenakshiCompanyAccess(request, companyId, ["administrator", "finance_approver"]);
     const supabase = createSupabaseAdminClient();
+    const url = new URL(request.url);
     // slim=1 leaves out the long payment-check and voucher lists (the drawer's first screen only needs counts).
-    const slim = new URL(request.url).searchParams.get("slim") === "1";
+    const slim = url.searchParams.get("slim") === "1";
+    const fresh = url.searchParams.get("fresh") === "1";
+    const cacheKey = `${company.id}:${proposalId}:${slim ? "slim" : "full"}`;
+    const cached = !fresh ? proposalDetailCache.store.get(cacheKey) : undefined;
+    if (cached && cached.expiresAt > Date.now()) {
+      return jsonWithCors(request, await cached.promise, { headers: { "Cache-Control": "private, max-age=30", "X-Cache": "HIT" } });
+    }
     const rpcArgs = { p_proposal_id: proposalId, p_company_id: company.id };
     let rpcResult = slim ? await supabase.rpc("get_proposal_detail_light", rpcArgs) : null;
     if (!rpcResult || rpcResult.error) rpcResult = await supabase.rpc("get_proposal_detail", rpcArgs);
@@ -160,7 +170,9 @@ export async function GET(request: Request, context: RouteContext) {
         proposal: raw.proposal as { id: string; customer_id: string; scheme_type: string; status: string; shortfall_amount: string | number | null; achieved_tier_id: string | null },
         posting: posting as { id: string; status: string } | null,
       });
-      return jsonWithCors(request, { proposal: raw.proposal, latestEvaluation: raw.latestEvaluation ?? null, openIssues: raw.openIssues ?? [], reviews: raw.reviews ?? [], creditNotePosting: posting ? { ...posting, document: safeDocument } : null, notification, tallyEvidence: formulaSnapshot.light ? { ...mappedEvidence, voucherCount: Number(formulaSnapshot.contributionTotal) || 0 } : mappedEvidence }, { headers: { "Cache-Control": "no-store", "X-Cache": "MISS" } });
+      const detailPayload = { proposal: raw.proposal, latestEvaluation: raw.latestEvaluation ?? null, openIssues: raw.openIssues ?? [], reviews: raw.reviews ?? [], creditNotePosting: posting ? { ...posting, document: safeDocument } : null, notification, tallyEvidence: formulaSnapshot.light ? { ...mappedEvidence, voucherCount: Number(formulaSnapshot.contributionTotal) || 0 } : mappedEvidence };
+      proposalDetailCache.store.set(cacheKey, { expiresAt: Date.now() + 60_000, promise: Promise.resolve(detailPayload) });
+      return jsonWithCors(request, detailPayload, { headers: { "Cache-Control": fresh ? "no-store" : "private, max-age=30", "X-Cache": "MISS" } });
     }
     if (rpcError && !isMissingRpc) console.warn("get_proposal_detail RPC failed, falling back:", rpcError);
     const fallback = await loadProposalDetailFallback(company, proposalId);

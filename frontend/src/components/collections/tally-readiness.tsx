@@ -118,6 +118,7 @@ export function useTallyHealth(options: { enabled?: boolean } = {}) {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const inFlight = useRef(false);
+  const lastHealthJson = useRef<string | null>(null);
   const load = useCallback(async () => {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -126,10 +127,15 @@ export function useTallyHealth(options: { enabled?: boolean } = {}) {
       inFlight.current = false;
       return;
     }
-    setLoading(true);
+    if (lastHealthJson.current === null) setLoading(true);
     try {
-      setHealth(await apiRequest<TallyHealth>(accessToken, `/api/companies/${company.id}/tally-health`));
-      setError(null);
+      const next = await apiRequest<TallyHealth>(accessToken, `/api/companies/${company.id}/tally-health`);
+      const nextJson = JSON.stringify(next);
+      if (nextJson !== lastHealthJson.current) {
+        lastHealthJson.current = nextJson;
+        setHealth(next);
+      }
+      setError((prev) => (prev === null ? prev : null));
     } catch (cause) {
       setError(userFacingError(cause, "Could not check the Tally connection."));
     } finally {
@@ -139,10 +145,11 @@ export function useTallyHealth(options: { enabled?: boolean } = {}) {
   }, [company.id]);
   useEffect(() => {
     if (!enabled) return;
+    lastHealthJson.current = null;
     setHealth(null);
     void load();
     const poll = () => { if (document.visibilityState === "visible") void load(); };
-    const interval = window.setInterval(poll, 15_000);
+    const interval = window.setInterval(poll, 45_000);
     document.addEventListener("visibilitychange", poll);
     return () => {
       window.clearInterval(interval);

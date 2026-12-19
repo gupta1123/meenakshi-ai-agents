@@ -49,9 +49,18 @@ export function useServerCheck(companyId: string, kind: "cd" | "tod", enabled: b
         }
       } finally { busy = false; if (!disposed) setLooking(false); }
     };
-    void poll();
-    const timer = window.setInterval(() => { void poll(); }, 3_000);
-    return () => { disposed = true; window.clearInterval(timer); };
+    let timer: number | null = null;
+    const schedule = () => {
+      if (disposed) return;
+      const delayMs = current.current ? 3_000 : 20_000;
+      timer = window.setTimeout(() => {
+        if (disposed) return;
+        if (document.hidden && !current.current) { schedule(); return; }
+        void poll().finally(schedule);
+      }, delayMs);
+    };
+    void poll().finally(schedule);
+    return () => { disposed = true; if (timer !== null) window.clearTimeout(timer); };
   }, [companyId, enabled, getToken, kind]);
   const stop = useCallback(async () => {
     const id = current.current;

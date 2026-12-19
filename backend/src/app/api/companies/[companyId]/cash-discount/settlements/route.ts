@@ -1,4 +1,5 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
+import { createMemoryCache } from "@/lib/api/memory-cache";
 import { MeenakshiAccessError, requireMeenakshiCompanyAccess } from "@/lib/authorization";
 import { isUuid } from "@/lib/security";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
@@ -47,36 +48,94 @@ function slimCdRow(row: Record<string, unknown>) {
   return rest;
 }
 
+const indexedRunsCache = new Map<string, boolean>();
+const latestCdRunIdCache = createMemoryCache<string | null>(60_000, 100);
+const cdSingleCache = createMemoryCache<Record<string, unknown>>(60_000, 400);
+const cdFullCache = createMemoryCache<ReturnType<typeof mergeCdSettlements>>(60_000, 60);
+
+async function getLatestCdRunId(supabase: ReturnType<typeof createSupabaseAdminClient>, companyId: string) {
+  const { value } = await latestCdRunIdCache.getOrLoad(companyId, async () => {
+    const { data, error } = await supabase.from("evaluation_runs")
+      .select("id")
+      .eq("company_id", companyId).eq("status", "completed").eq("summary->>cdDiscountBasis", "amount_per_tonne")
+      .order("completed_at", { ascending: false }).limit(1);
+    if (error) throw error;
+    return data?.[0]?.id ?? null;
+  });
+  return value;
+}
+
+async function runHasIndexedCdRows(supabase: ReturnType<typeof createSupabaseAdminClient>, companyId: string, runId: string) {
+  const key = `${companyId}:${runId}`;
+  const cached = indexedRunsCache.get(key);
+  if (cached !== undefined) return cached;
+  const { data, error } = await supabase.from("cd_settlement_rows")
+    .select("run_id").eq("company_id", companyId).eq("run_id", runId).limit(1);
+  if (error) return false;
+  const hasRows = Boolean(data?.length);
+  if (hasRows) {
+    indexedRunsCache.set(key, true);
+    if (indexedRunsCache.size > 200) indexedRunsCache.delete(indexedRunsCache.keys().next().value as string);
+  }
+  return hasRows;
+}
+
 /** One year-company's Cash Discount view (its latest saved check, invoices, Credit Notes). */
 async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null, slim = false) {
     const supabase = createSupabaseAdminClient();
-    // Single-invoice fast path: try indexed cd_settlement_rows first before reading multi-MB run summary.
+    // Single-invoice fast path: 1-round-trip RPC first, then indexed cd_settlement_rows fallback.
     if (invoiceGuid) {
-      const [indexedRowResult, runMetaResult, reviewResult, noteResult] = await Promise.all([
-        supabase.from("cd_settlement_rows")
-          .select("run_id, row_data")
-          .eq("company_id", company.id).eq("invoice_guid", invoiceGuid)
-          .order("created_at", { ascending: false }).limit(1),
-        supabase.from("evaluation_runs")
-          .select("id")
-          .eq("company_id", company.id).eq("status", "completed").eq("summary->>cdDiscountBasis", "amount_per_tonne")
-          .order("completed_at", { ascending: false }).limit(1),
-        supabase.from("cd_invoice_credit_reviews")
-          .select("invoice_guid,decisions").eq("company_id", company.id).eq("invoice_guid", invoiceGuid),
-        supabase.from("cash_discount_debit_note_postings")
-          .select("id, status, amount, verified_voucher_number, verified_at, failure_reason, created_at")
-          .eq("company_id", company.id).eq("note_kind", "credit_note").eq("debit_note_snapshot->sourceInvoice->>guid", invoiceGuid)
-          .order("created_at", { ascending: false }).limit(1),
-      ]);
-      if (runMetaResult.error) throw runMetaResult.error;
-      if (reviewResult.error) throw reviewResult.error;
-      if (noteResult.error) throw noteResult.error;
-      const latestRunId = runMetaResult.data?.[0]?.id ?? null;
+      let latestRunId: string | null = null;
       let row: Record<string, unknown> | null = null;
-      const indexed = !indexedRowResult.error ? indexedRowResult.data?.[0] : null;
-      if (indexed && (!latestRunId || indexed.run_id === latestRunId) && indexed.row_data && typeof indexed.row_data === "object") {
-        row = { ...(indexed.row_data as Record<string, unknown>) };
-      } else if (latestRunId) {
+      let creditNote: Record<string, unknown> | null = null;
+      const byInvoice = new Map<string, Record<string, { key: string; amount: number }>>();
+      const rpc = await supabase.rpc("get_cd_invoice_detail", { p_company_id: company.id, p_invoice_guid: invoiceGuid });
+      if (!rpc.error && rpc.data && typeof rpc.data === "object") {
+        const d = rpc.data as {
+          latestRunId?: string | null;
+          rowRunId?: string | null;
+          rowData?: Record<string, unknown> | null;
+          decisions?: Record<string, { key: string; amount: number }> | null;
+          creditNote?: Record<string, unknown> | null;
+        };
+        latestRunId = d.latestRunId ?? null;
+        if (d.decisions) byInvoice.set(invoiceGuid, d.decisions);
+        creditNote = d.creditNote ?? null;
+        if (d.rowData && (!latestRunId || d.rowRunId === latestRunId)) {
+          row = { ...d.rowData };
+        }
+      } else {
+        const [indexedRowResult, runIdFallback, reviewResult, noteResult] = await Promise.all([
+          supabase.from("cd_settlement_rows")
+            .select("run_id, row_data")
+            .eq("company_id", company.id).eq("invoice_guid", invoiceGuid)
+            .order("created_at", { ascending: false }).limit(1),
+          getLatestCdRunId(supabase, company.id),
+          supabase.from("cd_invoice_credit_reviews")
+            .select("invoice_guid,decisions").eq("company_id", company.id).eq("invoice_guid", invoiceGuid),
+          supabase.from("cash_discount_debit_note_postings")
+            .select("id, status, amount, verified_voucher_number, verified_at, failure_reason, created_at")
+            .eq("company_id", company.id).eq("note_kind", "credit_note").eq("debit_note_snapshot->sourceInvoice->>guid", invoiceGuid)
+            .order("created_at", { ascending: false }).limit(1),
+        ]);
+        if (reviewResult.error) throw reviewResult.error;
+        if (noteResult.error) throw noteResult.error;
+        latestRunId = runIdFallback;
+        for (const review of reviewResult.data ?? []) byInvoice.set(review.invoice_guid, review.decisions as Record<string, { key: string; amount: number }>);
+        const indexed = !indexedRowResult.error ? indexedRowResult.data?.[0] : null;
+        if (indexed && (!latestRunId || indexed.run_id === latestRunId) && indexed.row_data && typeof indexed.row_data === "object") {
+          row = { ...(indexed.row_data as Record<string, unknown>) };
+        }
+        creditNote = (noteResult.data?.[0] ?? null) as Record<string, unknown> | null;
+        if (creditNote) {
+          const { data: latest, error: latestError } = await supabase.from("notification_messages")
+            .select("status, sent_at, created_at").eq("company_id", company.id).eq("cash_discount_debit_note_posting_id", String(creditNote.id))
+            .order("created_at", { ascending: false }).limit(1);
+          if (latestError) throw latestError;
+          creditNote.whatsapp = latest?.[0] ? { status: String(latest[0].status), sentAt: latest[0].sent_at ?? null } : null;
+        }
+      }
+      if (!row && latestRunId && !(await runHasIndexedCdRows(supabase, company.id, latestRunId))) {
         const { data: runWithSummary, error: summaryError } = await supabase.from("evaluation_runs")
           .select("id, summary")
           .eq("company_id", company.id).eq("id", latestRunId).maybeSingle();
@@ -86,7 +145,6 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
         const found = allRows.find((item) => item.invoiceGuid === invoiceGuid) ?? null;
         if (found) row = { ...found };
       }
-      const byInvoice = new Map((reviewResult.data ?? []).map((review) => [review.invoice_guid, review.decisions]));
       const annotateSingle = (item: Record<string, unknown>) => {
         item.reviewRunId = latestRunId;
         item.gstDeadlinePassed = typeof item.gstLastDate === "string" && item.gstLastDate < new Date(Date.now() + 19800000).toISOString().slice(0, 10);
@@ -98,7 +156,7 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
             && typeof item.windowDeadline === "string" && typeof ref.voucherDate === "string" && Boolean(ref.evidenceKey);
           ref.requiresAdjustmentRecheck = ref.canClassifyPurpose && typeof item.windowDeadline === "string" && ref.voucherDate <= item.windowDeadline;
         }
-        const decisions = byInvoice.get(item.invoiceGuid);
+        const decisions = byInvoice.get(String(item.invoiceGuid ?? ""));
         if (!refs.length || !decisions || Object.keys(decisions).length !== refs.length || !refs.every((ref) => ref.evidenceKey && decisions[ref.tallyGuid]?.key === ref.evidenceKey)) return item;
         const credited = refs.reduce((sum, ref) => sum + Math.round(Number(decisions[ref.tallyGuid].amount) * 100), 0) / 100;
         const eligible = Number(item.creditAmount || 0);
@@ -115,14 +173,6 @@ async function loadCompanyCd(company: { id: string }, invoiceGuid: string | null
           .eq("company_id", company.id).eq("tally_ledger_guid", String(row.customerId)).maybeSingle();
         const group = customer?.customer_groups as { name?: string } | { name?: string }[] | null | undefined;
         row.customerGroup = (Array.isArray(group) ? group[0]?.name : group?.name) ?? null;
-      }
-      const creditNote = (noteResult.data?.[0] ?? null) as Record<string, unknown> | null;
-      if (creditNote) {
-        const { data: latest, error: latestError } = await supabase.from("notification_messages")
-          .select("status, sent_at, created_at").eq("company_id", company.id).eq("cash_discount_debit_note_posting_id", String(creditNote.id))
-          .order("created_at", { ascending: false }).limit(1);
-        if (latestError) throw latestError;
-        creditNote.whatsapp = latest?.[0] ? { status: String(latest[0].status), sentAt: latest[0].sent_at ?? null } : null;
       }
       return { single: { row: row ? annotateSingle(row) : null, creditNote } } as const;
     }
@@ -300,31 +350,42 @@ export async function GET(request: Request, context: RouteContext) {
     const invoiceGuid = url.searchParams.get("invoice");
     const slim = url.searchParams.get("slim") === "1";
     const fresh = url.searchParams.get("fresh") === "1";
-    const cacheHeader = fresh ? "no-store" : "private, max-age=10, stale-while-revalidate=30";
+    const cacheHeader = fresh ? "no-store" : "private, max-age=30, stale-while-revalidate=60";
     // The years of a split Tally company are one company to the user: read every year in parallel and merge.
     const members = await loadCompanyGroup(company.id, organization.id);
     const years = members.length ? members : [{ id: company.id, name: "", guid: "", booksFrom: null }];
     if (invoiceGuid) {
-      const reversed = [...years].reverse();
-      const loadedAll = await Promise.all(reversed.map((year) => loadCompanyCd({ id: year.id }, invoiceGuid)));
-      for (let i = 0; i < reversed.length; i += 1) {
-        const loaded = loadedAll[i];
-        const single = "single" in loaded ? loaded.single : null;
-        if (single && (single.row || single.creditNote)) {
-          return jsonWithCors(request, { ...single, companyId: reversed[i].id }, { headers: { "Cache-Control": cacheHeader } });
+      const requestedYearId = url.searchParams.get("yearCompanyId");
+      const targetYears = requestedYearId && years.some((year) => year.id === requestedYearId)
+        ? years.filter((year) => year.id === requestedYearId)
+        : [...years].reverse();
+      const singleKey = `${targetYears.map((year) => year.id).join(",")}:${invoiceGuid}`;
+      const { value: singlePayload, hit } = await cdSingleCache.getOrLoad(singleKey, async () => {
+        const loadedAll = await Promise.all(targetYears.map((year) => loadCompanyCd({ id: year.id }, invoiceGuid)));
+        for (let i = 0; i < targetYears.length; i += 1) {
+          const loaded = loadedAll[i];
+          const single = "single" in loaded ? loaded.single : null;
+          if (single && (single.row || single.creditNote)) {
+            return { ...single, companyId: targetYears[i].id };
+          }
+        }
+        return { row: null, creditNote: null };
+      }, { fresh });
+      return jsonWithCors(request, singlePayload, { headers: { "Cache-Control": cacheHeader, "X-Cache": hit ? "HIT" : "MISS" } });
+    }
+    const cacheKey = `${years.map((year) => year.id).join(",")}:${slim ? "slim" : "full"}`;
+    const { value: merged, hit } = await cdFullCache.getOrLoad(cacheKey, async () => {
+      const loadedYears = await Promise.all(years.map((year) => loadCompanyCd({ id: year.id }, null, slim)));
+      const parts: CdPart[] = [];
+      for (let i = 0; i < years.length; i += 1) {
+        const loaded = loadedYears[i];
+        if ("full" in loaded) {
+          parts.push({ companyId: years[i].id, companyName: years[i].name, booksFrom: years[i].booksFrom, data: loaded.full as unknown as CdPart["data"] });
         }
       }
-      return jsonWithCors(request, { row: null, creditNote: null }, { headers: { "Cache-Control": cacheHeader } });
-    }
-    const loadedYears = await Promise.all(years.map((year) => loadCompanyCd({ id: year.id }, null, slim)));
-    const parts: CdPart[] = [];
-    for (let i = 0; i < years.length; i += 1) {
-      const loaded = loadedYears[i];
-      if ("full" in loaded) {
-        parts.push({ companyId: years[i].id, companyName: years[i].name, booksFrom: years[i].booksFrom, data: loaded.full as unknown as CdPart["data"] });
-      }
-    }
-    return jsonWithCors(request, mergeCdSettlements(parts), { headers: { "Cache-Control": cacheHeader } });
+      return mergeCdSettlements(parts);
+    }, { fresh });
+    return jsonWithCors(request, merged, { headers: { "Cache-Control": cacheHeader, "X-Cache": hit ? "HIT" : "MISS" } });
   } catch (error) {
     if (error instanceof MeenakshiAccessError) return jsonWithCors(request, { error: error.message }, { status: error.status });
     console.error("Could not load Cash Discount settlements:", error);

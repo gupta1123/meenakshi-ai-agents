@@ -1,3 +1,4 @@
+import { createMemoryCache } from "@/lib/api/memory-cache";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 /**
@@ -29,19 +30,24 @@ function toMember(row: Row): GroupMember {
   return { id: row.id, name: row.tally_company_name, guid: row.tally_company_guid ?? "", booksFrom: row.tally_books_from };
 }
 
+const companyGroupCache = createMemoryCache<GroupMember[]>(300_000, 200);
+
 /** Every active company of the same Tally company in the same organization, oldest year first. */
 export async function loadCompanyGroup(companyId: string, organizationId: string): Promise<GroupMember[]> {
-  const db = createSupabaseAdminClient();
-  const { data: self, error } = await db.from("companies").select("tally_company_guid").eq("id", companyId).eq("organization_id", organizationId).maybeSingle();
-  if (error) throw error;
-  const guid = (self as { tally_company_guid: string | null } | null)?.tally_company_guid;
-  if (!guid) return [];
-  const { data, error: groupError } = await db.from("companies")
-    .select("id, tally_company_name, tally_company_guid, tally_books_from")
-    .eq("organization_id", organizationId).eq("tally_company_guid", guid).eq("is_active", true)
-    .order("tally_books_from", { ascending: true });
-  if (groupError) throw groupError;
-  return ((data ?? []) as Row[]).map(toMember);
+  const { value } = await companyGroupCache.getOrLoad(`${organizationId}:${companyId}`, async () => {
+    const db = createSupabaseAdminClient();
+    const { data: self, error } = await db.from("companies").select("tally_company_guid").eq("id", companyId).eq("organization_id", organizationId).maybeSingle();
+    if (error) throw error;
+    const guid = (self as { tally_company_guid: string | null } | null)?.tally_company_guid;
+    if (!guid) return [];
+    const { data, error: groupError } = await db.from("companies")
+      .select("id, tally_company_name, tally_company_guid, tally_books_from")
+      .eq("organization_id", organizationId).eq("tally_company_guid", guid).eq("is_active", true)
+      .order("tally_books_from", { ascending: true });
+    if (groupError) throw groupError;
+    return ((data ?? []) as Row[]).map(toMember);
+  });
+  return value;
 }
 
 /** The ids a list screen should read for this company: its own year plus every sibling year. */

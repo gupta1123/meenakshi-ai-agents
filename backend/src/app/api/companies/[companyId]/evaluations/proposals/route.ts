@@ -1,4 +1,5 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
+import { createMemoryCache } from "@/lib/api/memory-cache";
 import { MeenakshiAccessError, requireMeenakshiCompanyAccess } from "@/lib/authorization";
 import { isUuid } from "@/lib/security";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
@@ -56,14 +57,22 @@ async function loadPaymentSummaries(supabase: AdminClient, companyId: string, ev
 }
 
 const postingColumns = "id, proposal_id, status, discount_amount, credit_note_date, verified_voucher_number, verified_at, failure_reason, reconciliation_reason, last_reconciled_at, updated_at";
+const proposalsResponseCache = createMemoryCache<Record<string, unknown>>(60_000, 200);
 
 async function loadPostings(supabase: AdminClient, companyId: string, ids: string[]) {
-  const chunks: string[][] = [];
-  for (let index = 0; index < ids.length; index += 100) chunks.push(ids.slice(index, index + 100));
-  const results = await Promise.all(chunks.map((chunk) => supabase.from("credit_note_postings").select(postingColumns).eq("company_id", companyId).in("proposal_id", chunk)));
-  const failed = results.find((result) => result.error);
-  if (failed?.error) return { data: null, error: failed.error };
-  return { data: results.flatMap((result) => result.data ?? []) as unknown as Array<{ id: string; proposal_id: string; status: string; discount_amount: unknown; credit_note_date: unknown; verified_voucher_number: unknown; verified_at: unknown; failure_reason: unknown; reconciliation_reason: unknown; last_reconciled_at: unknown; updated_at: unknown }>, error: null };
+  if (ids.length > 100) {
+    const { data, error } = await supabase.from("credit_note_postings")
+      .select(postingColumns)
+      .eq("company_id", companyId)
+      .limit(2000);
+    if (error) return { data: null, error };
+    const wanted = new Set(ids);
+    const filtered = (data ?? []).filter((row) => wanted.has(String((row as { proposal_id?: unknown }).proposal_id ?? "")));
+    return { data: filtered as unknown as Array<{ id: string; proposal_id: string; status: string; discount_amount: unknown; credit_note_date: unknown; verified_voucher_number: unknown; verified_at: unknown; failure_reason: unknown; reconciliation_reason: unknown; last_reconciled_at: unknown; updated_at: unknown }>, error: null };
+  }
+  const { data, error } = await supabase.from("credit_note_postings").select(postingColumns).eq("company_id", companyId).in("proposal_id", ids);
+  if (error) return { data: null, error };
+  return { data: (data ?? []) as unknown as Array<{ id: string; proposal_id: string; status: string; discount_amount: unknown; credit_note_date: unknown; verified_voucher_number: unknown; verified_at: unknown; failure_reason: unknown; reconciliation_reason: unknown; last_reconciled_at: unknown; updated_at: unknown }>, error: null };
 }
 
 export async function GET(request: Request, context: RouteContext) {
@@ -89,7 +98,23 @@ export async function GET(request: Request, context: RouteContext) {
     const byPeriod = Boolean(periodStart && periodEnd);
     const maxLimit = byPeriod ? 2000 : 500;
     const limit = Number.isFinite(requestedLimit) ? Math.min(maxLimit, Math.max(1, Math.floor(requestedLimit))) : 250;
+    const fresh = url.searchParams.get("fresh") === "1";
+    const cacheKey = `${company.id}:${schemeType ?? ""}:${status ?? ""}:${activeOnly}:${withPosting}:${periodStart ?? ""}:${periodEnd ?? ""}:${schemeVersionId ?? ""}:${limit}:${cursor ?? ""}`;
+    const { value: responseBody, hit } = await proposalsResponseCache.getOrLoad(cacheKey, async () => {
     const supabase = createSupabaseAdminClient();
+    if (schemeType === "tod" && byPeriod && !status && !cursor && !withPosting && !activeOnly) {
+      const rpc = await supabase.rpc("list_tod_period_proposals", {
+        p_company_id: company.id,
+        p_period_start: periodStart!,
+        p_period_end: periodEnd!,
+        p_scheme_version_id: schemeVersionId ?? null,
+        p_limit: limit,
+      });
+      if (!rpc.error && Array.isArray(rpc.data)) {
+        const proposals = (rpc.data as Array<{ proposal: Record<string, unknown> }>).map((row) => row.proposal);
+        return { proposals, nextCursor: null, hasMore: false };
+      }
+    }
     // The select string is built from the request (embedded joins), which the generated types can't follow.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let query: any = (supabase.from("discount_proposals") as any)
@@ -124,7 +149,7 @@ export async function GET(request: Request, context: RouteContext) {
     const summaryByEvaluation = new Map<string, ReturnType<typeof paymentSummary>>();
     const [{ data: postings, error: postingsError }, latest] = ids.length
       ? await Promise.all([
-        // 100 ids at a time: a long list in one request URL is rejected by the database gateway.
+        // Single query per company when loading > 100 proposals.
         loadPostings(supabase, company.id, ids),
         // One database call returns each customer's newest evaluation, its run status and the payment summary.
         supabase.rpc("proposal_latest_evaluations", { p_company_id: company.id, p_proposal_ids: ids, p_with_payment: hasTod }),
@@ -154,7 +179,7 @@ export async function GET(request: Request, context: RouteContext) {
       }
     }
     const postingByProposal = new Map((postings ?? []).map((posting) => [posting.proposal_id, posting]));
-    return jsonWithCors(request, {
+    return {
       // A customer Tally no longer lists (is_available = false) is left out of Turnover Discount results
       // unless a Credit Note already exists, so it doesn't inflate customer counts.
       proposals: proposals.filter((proposal) => !(proposal.scheme_type === "tod" && proposal.customers?.is_available === false && !postingByProposal.has(proposal.id))).map((proposal) => {
@@ -176,7 +201,9 @@ export async function GET(request: Request, context: RouteContext) {
       }),
       nextCursor,
       hasMore,
-    }, { headers: { "Cache-Control": "private, max-age=10, stale-while-revalidate=20" } });
+    };
+    }, { fresh });
+    return jsonWithCors(request, responseBody, { headers: { "Cache-Control": fresh ? "no-store" : "private, max-age=30, stale-while-revalidate=60", "X-Cache": hit ? "HIT" : "MISS" } });
   } catch (error) {
     if (error instanceof MeenakshiAccessError) return jsonWithCors(request, { error: error.message }, { status: error.status });
     console.error("Could not list evaluation proposals:", error);

@@ -98,7 +98,8 @@ export function GuidedEvaluationQueue({ scheme, ruleVersionId, latestRun, onErro
     const submitted = latestRunRef.current;
     if (submitted) setRuns((current) => current.some((run) => run.id === submitted.id) ? current : [{ ...submitted, scheme_type: scheme }, ...current]);
     setDismissedRunId(null);
-    void load(Boolean(submitted));
+    const needsFresh = Boolean(submitted && !["completed", "completed_with_issues", "failed", "cancelled"].includes(submitted.status));
+    void load(needsFresh);
   }, [companyKey, latestRunId, load, scheme]);
 
   const activeRuns = runs.filter((run) => !["completed", "completed_with_issues", "failed", "cancelled"].includes(run.status));

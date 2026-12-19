@@ -52,18 +52,20 @@ export function CompanyProvider({ bootstrap, initialCompanyId, children }: { boo
   const base = companies.find((item) => item.company.id === companyId) ?? companies[0];
   // The override only ever points at another year of the chosen company.
   const selected = (yearOverride && base?.company.year_members?.some((member) => member.id === yearOverride) ? companies.find((item) => item.company.id === yearOverride) : null) ?? base;
-  if (!selected) return null;
-
-  const value: CompanyContextValue = {
-    company: selected.company,
-    organization: selected.organization,
-    availableCompanies: companies,
-    isAdministrator: selected.organization.roles.includes("administrator"),
-    isFinanceApprover: selected.organization.roles.includes("finance_approver"),
-    companyKey,
-    pendingRunView,
-    setWorkingYear,
-  };
+  const value = useMemo<CompanyContextValue | null>(() => {
+    if (!selected) return null;
+    return {
+      company: selected.company,
+      organization: selected.organization,
+      availableCompanies: companies,
+      isAdministrator: selected.organization.roles.includes("administrator"),
+      isFinanceApprover: selected.organization.roles.includes("finance_approver"),
+      companyKey,
+      pendingRunView,
+      setWorkingYear,
+    };
+  }, [companies, companyKey, selected, setWorkingYear]);
+  if (!value) return null;
 
   return <CompanyContext.Provider value={value}>{children}</CompanyContext.Provider>;
 }
